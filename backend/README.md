@@ -30,6 +30,7 @@ Tooling:
 uv run ruff check .
 uv run ruff format --check .
 uv run pytest -q
+uv run mypy
 ```
 
 The lockfile pins resolved dependencies. Tests use mocked provider HTTP responses and temporary databases. Live OAuth, MusicKit authorization, Vertex recognition and real playlist creation need deliberate account acceptance testing. No actual playlists were created during implementation.

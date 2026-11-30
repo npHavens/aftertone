@@ -1,3 +1,5 @@
+"""Spotify and Apple Music: tokens, catalog search, track checks and playlist publishing."""
+
 from __future__ import annotations
 
 import asyncio
@@ -27,10 +29,12 @@ PREFLIGHT_FAILED = (
 
 
 def unavailable_track():
+    """Return the error for a selected track the user's account can no longer play."""
     return Problem("unavailable_track", "A selected track is unavailable. Review your selection.")
 
 
 def spotify_track_available(track, track_id):
+    """Return whether Spotify will play track_id, or a relinked equivalent, for this user."""
     if track.get("is_playable") is False or track.get("restrictions"):
         return False
     same_track = (
@@ -42,7 +46,10 @@ def spotify_track_available(track, track_id):
 
 
 class Providers:
+    """The Spotify and Apple Music adapters, sharing one HTTP client."""
+
     def __init__(self, settings, store):
+        """Open the shared HTTP client; the app closes it when it stops."""
         self.settings = settings
         self.store = store
         self.http = httpx.AsyncClient(timeout=30, follow_redirects=False)
@@ -50,6 +57,11 @@ class Providers:
         self.apple_tokens = {}
 
     def developer_token(self, browser=False):
+        """Return a cached or newly signed Apple Music developer token.
+
+        The browser token is limited to the app's origin and lasts 30 days. The server token
+        has no origin limit, lasts an hour and never reaches the browser.
+        """
         if not self.settings.capabilities()["appleMusic"]:
             raise Problem(
                 "setup_required",
@@ -74,18 +86,21 @@ class Providers:
                 algorithm="ES256",
                 headers={"kid": self.settings.apple_key},
             )
-        except Exception:
-            raise Problem("setup_required", "Apple Music signing key could not be loaded.", 503)
+        except Exception as error:
+            raise Problem(
+                "setup_required", "Apple Music signing key could not be loaded.", 503
+            ) from error
         self.apple_tokens[audience] = {"token": token, "expires": now + lifetime}
         return token
 
     async def send(self, method, url, **kwargs):
+        """Make an HTTP request and return its JSON body, turning failures into Problems."""
         try:
             response = await self.http.request(method, url, **kwargs)
-        except httpx.HTTPError:
+        except httpx.HTTPError as error:
             raise Problem(
                 "upstream_unavailable", "The music service did not return a response.", 502, True
-            )
+            ) from error
         if response.status_code == 400 and url == "https://accounts.spotify.com/api/token":
             raise Problem(
                 "provider_authorization", "Spotify authorization expired. Reconnect Spotify.", 401
@@ -114,10 +129,13 @@ class Providers:
             )
         try:
             return response.json() if response.content else {}
-        except ValueError:
-            raise Problem("provider_error", "The music service returned an invalid response.", 502)
+        except ValueError as error:
+            raise Problem(
+                "provider_error", "The music service returned an invalid response.", 502
+            ) from error
 
     def current_data(self, session):
+        """Reload the session's data from the store, picking up a token another call refreshed."""
         current = self.store.get_by_id(session["id"])
         if not current:
             raise Problem(
@@ -127,6 +145,10 @@ class Providers:
         return current["data"]
 
     async def request(self, session, method, path, **kwargs):
+        """Call the session's music service, first refreshing a Spotify token that's near expiry.
+
+        path is relative to the service's API, or a pagination URL on the same host.
+        """
         if session["data"]["service"] == "spotify":
             async with self.refresh_lock:
                 # Re-read under the lock so concurrent calls see a token another call refreshed.
@@ -177,6 +199,7 @@ class Providers:
         return await self.send(method, url, headers=headers, **kwargs)
 
     def album_shape(self, item, service):
+        """Convert a Spotify or Apple Music album into the app's album, with no tracks yet."""
         if service == "spotify":
             return {
                 "id": item["id"],
@@ -200,6 +223,7 @@ class Providers:
         }
 
     def track_shape(self, track, service):
+        """Convert a Spotify or Apple Music track into the app's track."""
         if service == "spotify":
             return {
                 "id": track["id"],
@@ -218,6 +242,7 @@ class Providers:
         }
 
     def playable_track(self, track, service):
+        """Return whether preflight would accept this album track."""
         # Offer only what preflight will accept, so a confirmed album can always be published.
         if service == "spotify":
             return spotify_track_available(track, track["id"])
@@ -225,6 +250,7 @@ class Providers:
         return track.get("type") == "songs" and bool(track.get("attributes", {}).get("playParams"))
 
     async def search(self, session, q, offset=0):
+        """Search the session's catalog and return up to 10 albums, starting at offset."""
         service = session["data"]["service"]
         if service == "spotify":
             result = await self.request(
@@ -245,6 +271,7 @@ class Providers:
         return [self.album_shape(item, service) for item in items]
 
     async def album(self, session, album_id):
+        """Return an album with its playable tracks, reading at most 100 pages of tracks."""
         if not re.fullmatch(r"[A-Za-z0-9.\-]+", album_id):
             raise Problem("invalid_id", "Invalid catalog album ID.")
         service = session["data"]["service"]
@@ -275,6 +302,7 @@ class Providers:
         raise Problem("provider_error", "Album track pagination exceeded the safety limit.", 502)
 
     async def validate_tracks(self, session, ids):
+        """Check that every track is still available, raising the earliest track's failure."""
         # The workers share one list of tracks, so each finished check starts the next one and a
         # slow track never holds back the ones after it.
         tracks = iter(enumerate(ids))
@@ -309,6 +337,7 @@ class Providers:
             raise error
 
     async def validate_track(self, session, track_id):
+        """Raise unavailable_track unless the catalog still offers this song to the user."""
         if session["data"]["service"] == "spotify":
             # Without a market, Spotify omits is_playable and restrictions entirely.
             track = await self.request(
@@ -331,11 +360,18 @@ class Providers:
             raise unavailable_track()
 
     def finish(self, op, **changes):
+        """Apply the changes to an operation, save it and return it."""
         op.update(changes)
         self.store.save_operation(op)
         return op
 
     async def publish(self, session, op, payload):
+        """Check the tracks, create the playlist and add them, saving progress after each write.
+
+        A failed track check, or a definite rejection before the playlist exists, marks the
+        operation failed so the user can publish again. Any other failure marks it
+        needs_attention, and its writes are never replayed.
+        """
         # Preflight is read-only, so any failure here is definitive and unlocks the draft.
         try:
             await self.validate_tracks(session, payload["trackIds"])
