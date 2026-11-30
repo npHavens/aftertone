@@ -5,7 +5,7 @@ requires-python = ">=3.11"
 dependencies = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "httpx>=0.28,<1", "cryptography>=44", "PyJWT[crypto]>=2.10,<3", "Pillow>=11", "python-multipart>=0.0.20", "google-genai>=1.0,<2", "python-dotenv>=1"]
 
 [dependency-groups]
-dev = ["pytest>=8", "pytest-asyncio>=0.25", "ruff>=0.12"]
+dev = ["pytest>=8", "pytest-asyncio>=0.25", "ruff>=0.12", "mypy>=1.15,<2"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
@@ -16,4 +16,25 @@ target-version = "py311"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I"]
+# The Google docstring convention turns off D401, so it's selected again: summaries are imperative.
+select = ["E", "F", "I", "UP", "B", "D", "D401"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["app"]
+
+# Temporary: each typing PR removes one module from this list, and the last one deletes the block.
+[[tool.mypy.overrides]]
+module = ["app.core", "app.main", "app.providers"]
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_calls = false
+disallow_untyped_decorators = false
+check_untyped_defs = false

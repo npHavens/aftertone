@@ -45,6 +45,7 @@ backend/.local/
 **/__pycache__/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
 *.pyc
 *.p8
 *.sqlite*

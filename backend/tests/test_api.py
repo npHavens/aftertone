@@ -1185,6 +1185,14 @@ def test_invalid_model_output_is_a_retryable_recognition_failure(recognition):
     assert response.json()["retryable"] is True
 
 
+def test_recognition_without_a_photo_is_an_invalid_request(recognition):
+    client, model = recognition
+    response = client.post("/api/recognize", headers=csrf(client))
+    assert response.status_code == 422
+    assert response.json()["code"] == "invalid_request"
+    assert model.calls == []
+
+
 @pytest.mark.parametrize(
     "album_response",
     [

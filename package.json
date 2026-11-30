@@ -16,7 +16,8 @@
     "check": "npm run lint && npm run format:check && npm run typecheck && npm test",
     "lint:backend": "uv run --project backend ruff check backend",
     "format:backend": "uv run --project backend ruff format backend",
-    "check:backend": "uv run --project backend ruff check backend && uv run --project backend ruff format --check backend && uv run --project backend pytest backend/tests"
+    "typecheck:backend": "uv run --directory backend mypy",
+    "check:backend": "uv run --project backend ruff check backend && uv run --project backend ruff format --check backend && uv run --directory backend mypy && uv run --project backend pytest backend/tests"
   },
   "dependencies": {
     "canvas-confetti": "^1.9.4",

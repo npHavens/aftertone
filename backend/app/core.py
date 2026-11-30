@@ -1,3 +1,5 @@
+"""Settings, the SQLite store (session data encrypted), rate limits and the API's errors."""
+
 from __future__ import annotations
 
 import hashlib
@@ -14,7 +16,14 @@ from dotenv import load_dotenv
 
 
 class Problem(Exception):
+    """An error the API returns to the browser as JSON, with a stable code."""
+
     def __init__(self, code, message, status=400, retryable=False):
+        """Set the code, the user-facing message, the HTTP status and whether a retry can help.
+
+        write_not_started is set when the error came before any provider write, such as a failed
+        token refresh.
+        """
         self.code = code
         self.message = message
         self.status = status
@@ -24,6 +33,8 @@ class Problem(Exception):
 
 @dataclass
 class Settings:
+    """Local configuration; env() reads it from the environment and backend/.env."""
+
     origin: str = "http://127.0.0.1:3000"
     redirect: str = "http://127.0.0.1:3000/api/auth/spotify/callback"
     spotify_id: str = ""
@@ -40,6 +51,7 @@ class Settings:
 
     @classmethod
     def env(cls):
+        """Read backend/.env without overriding variables already set, then build settings."""
         load_dotenv(Path(__file__).resolve().parents[1] / ".env")
         return cls(
             origin=os.getenv("FRONTEND_ORIGIN", cls.origin),
@@ -58,6 +70,7 @@ class Settings:
         )
 
     def capabilities(self):
+        """Report which features are configured; the frontend shows setup states for the rest."""
         key = bool(self.encryption_key)
         return {
             "spotify": key
@@ -71,13 +84,20 @@ class Settings:
 
 
 class Store:
+    """Sessions and publish operations in local SQLite, with session data encrypted at rest."""
+
     def __init__(self, settings):
+        """Open the database, drop expired sessions and flag publishes a restart interrupted.
+
+        An interrupted publish becomes needs_attention, because its writes can't be replayed.
+        """
         self.settings = settings
         path = Path(settings.store_path)
         if not path.is_absolute():
             path = Path(__file__).resolve().parents[1] / path
         path.parent.mkdir(parents=True, exist_ok=True)
-        # Anonymous local sessions work without setup. Provider authorization never uses this ephemeral key.
+        # Anonymous local sessions work without setup. Provider authorization never uses this
+        # ephemeral key.
         self.cipher = Fernet(
             settings.encryption_key.encode() if settings.encryption_key else Fernet.generate_key()
         )
@@ -85,8 +105,13 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
         PRAGMA journal_mode=WAL;
-        CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, expires REAL, csrf TEXT, data TEXT);
-        CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY, owner TEXT, idem TEXT, digest TEXT, expires REAL, data TEXT, UNIQUE(owner,idem));
+        CREATE TABLE IF NOT EXISTS sessions(
+            id TEXT PRIMARY KEY, expires REAL, csrf TEXT, data TEXT
+        );
+        CREATE TABLE IF NOT EXISTS operations(
+            id TEXT PRIMARY KEY, owner TEXT, idem TEXT, digest TEXT, expires REAL, data TEXT,
+            UNIQUE(owner,idem)
+        );
         """)
         self.db.execute("DELETE FROM sessions WHERE expires < ?", (time.time(),))
         self.db.execute("DELETE FROM operations WHERE owner NOT IN (SELECT id FROM sessions)")
@@ -96,15 +121,24 @@ class Store:
             if data["status"] == "processing":
                 data.update(
                     status="needs_attention",
-                    message="The local server stopped during publishing. Check your music library before creating another playlist.",
+                    message=(
+                        "The local server stopped during publishing. Check your music library "
+                        "before creating another playlist."
+                    ),
                 )
                 self.save_operation(data)
 
     @staticmethod
     def digest(raw):
+        """Return a string's SHA-256 hex digest.
+
+        It names stored sessions after their cookie, detects a changed publish payload and
+        derives the public session scope, so changing it affects all three.
+        """
         return hashlib.sha256(raw.encode()).hexdigest()
 
     def create(self, data=None):
+        """Create a session and return its raw cookie value with the stored session."""
         raw, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         sid = self.digest(raw)
         self.db.execute(
@@ -114,14 +148,17 @@ class Store:
         return raw, {"id": sid, "csrf": csrf, "data": data or {}}
 
     def encrypt(self, data):
+        """Serialize session data as JSON and encrypt it with the store's key."""
         return self.cipher.encrypt(json.dumps(data).encode()).decode()
 
     def get(self, raw):
+        """Return the live session for a raw cookie value, or None."""
         if not raw:
             return None
         return self.get_by_id(self.digest(raw))
 
     def get_by_id(self, sid):
+        """Return the live session with this ID, or None if it expired or can't be decrypted."""
         row = self.db.execute(
             "SELECT * FROM sessions WHERE id=? AND expires>?", (sid, time.time())
         ).fetchone()
@@ -137,15 +174,22 @@ class Store:
             return None
 
     def save(self, session):
+        """Encrypt and store the session's data; its expiry doesn't change."""
         self.db.execute(
             "UPDATE sessions SET data=? WHERE id=?", (self.encrypt(session["data"]), session["id"])
         )
 
     def delete(self, sid):
+        """Delete a session and its publish operations."""
         self.db.execute("DELETE FROM sessions WHERE id=?", (sid,))
         self.db.execute("DELETE FROM operations WHERE owner=?", (sid,))
 
     def begin_operation(self, owner, idem, payload):
+        """Start a publish under an idempotency key, or return the one the key already started.
+
+        Returns the operation and whether it was created. Reusing a key for a different payload
+        raises idempotency_conflict, and reusing an expired one raises operation_expired.
+        """
         digest = self.digest(json.dumps(payload, sort_keys=True, separators=(",", ":")))
         op = {"id": secrets.token_urlsafe(18), "status": "processing", "addedCount": 0}
         self.db.execute("BEGIN IMMEDIATE")
@@ -157,7 +201,8 @@ class Store:
                 if existing["expires"] <= time.time():
                     raise Problem(
                         "operation_expired",
-                        "This publish record expired. Check your music library before publishing again.",
+                        "This publish record expired. Check your music library before publishing "
+                        "again.",
                         410,
                     )
                 if existing["digest"] != digest:
@@ -182,6 +227,7 @@ class Store:
             raise
 
     def get_operation(self, op_id, owner):
+        """Return the owner's unexpired publish operation, or None."""
         row = self.db.execute(
             "SELECT data FROM operations WHERE id=? AND owner=? AND expires>?",
             (op_id, owner, time.time()),
@@ -189,16 +235,21 @@ class Store:
         return json.loads(row["data"]) if row else None
 
     def save_operation(self, op):
+        """Overwrite the stored state of a publish operation."""
         self.db.execute("UPDATE operations SET data=? WHERE id=?", (json.dumps(op), op["id"]))
 
 
 class RateLimiter:
+    """In-memory sliding-window request counts per key."""
+
     def __init__(self, window=60):
+        """Count requests over a window of this many seconds."""
         self.window = window
         self.hits = {}
         self.pruned_at = float("-inf")
 
     def hit(self, key, maximum, now=None):
+        """Record a request, raising rate_limited if the key already has maximum in the window."""
         now = time.monotonic() if now is None else now
         # Once per window, drop keys whose newest hit left it, so abandoned sessions don't
         # accumulate and the map isn't rebuilt on every request.
