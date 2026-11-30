@@ -54,14 +54,21 @@ class Session(TypedDict):
 
 
 class PublishPayload(TypedDict):
-    """The playlist a publish creates: its name and its track IDs, without duplicates."""
+    """The playlist a publish creates: main.Playlist with its name trimmed and duplicates dropped.
+
+    The store digests it to spot a publish key reused for a different playlist, so a field
+    added to Playlist belongs here too.
+    """
 
     name: str
     trackIds: list[str]
 
 
 class Operation(TypedDict):
-    """A publish operation, as the store keeps it and the API returns it."""
+    """A publish operation, as the store keeps it and the API returns it.
+
+    The frontend's PlaylistOperation in types/index.ts mirrors it; change both together.
+    """
 
     id: str
     status: OperationStatus
@@ -70,6 +77,14 @@ class Operation(TypedDict):
     message: NotRequired[str]
     playlistId: NotRequired[str]
     playlistUrl: NotRequired[str | None]
+
+
+class Capabilities(TypedDict):
+    """Which features are configured; the frontend shows setup states for the rest."""
+
+    spotify: bool
+    appleMusic: bool
+    recognition: bool
 
 
 class Problem(Exception):
@@ -126,8 +141,8 @@ class Settings:
             ttl=int(os.getenv("SESSION_TTL_SECONDS", "86400")),
         )
 
-    def capabilities(self) -> dict[str, bool]:
-        """Report which features are configured; the frontend shows setup states for the rest."""
+    def capabilities(self) -> Capabilities:
+        """Report which features are configured."""
         key = bool(self.encryption_key)
         return {
             "spotify": key
