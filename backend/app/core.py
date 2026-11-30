@@ -1,4 +1,4 @@
-"""Settings, the encrypted SQLite store, rate limits and the errors the API returns."""
+"""Settings, the SQLite store (session data encrypted), rate limits and the API's errors."""
 
 from __future__ import annotations
 
@@ -130,7 +130,11 @@ class Store:
 
     @staticmethod
     def digest(raw):
-        """Return a string's SHA-256 hex digest; sessions are stored under the cookie's digest."""
+        """Return a string's SHA-256 hex digest.
+
+        It names stored sessions after their cookie, detects a changed publish payload and
+        derives the public session scope, so changing it affects all three.
+        """
         return hashlib.sha256(raw.encode()).hexdigest()
 
     def create(self, data=None):

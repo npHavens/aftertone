@@ -16,9 +16,11 @@ target-version = "py311"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "D"]
-# D203 and D213 conflict with D211 and D212; this keeps the summary on the docstring's first line.
-ignore = ["D203", "D213"]
+# The Google docstring convention turns off D401, so it's selected again: summaries are imperative.
+select = ["E", "F", "I", "UP", "B", "D", "D401"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["D"]
@@ -27,3 +29,12 @@ ignore = ["D203", "D213"]
 python_version = "3.11"
 strict = true
 files = ["app"]
+
+# Temporary: each typing PR removes one module from this list, and the last one deletes the block.
+[[tool.mypy.overrides]]
+module = ["app.core", "app.main", "app.providers"]
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_calls = false
+disallow_untyped_decorators = false
+check_untyped_defs = false

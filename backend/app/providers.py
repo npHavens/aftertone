@@ -59,8 +59,9 @@ class Providers:
     def developer_token(self, browser=False):
         """Return a cached or newly signed Apple Music developer token.
 
-        The browser token is limited to the app's origin and lasts 30 days. The server token
-        has no origin limit, lasts an hour and never reaches the browser.
+        The browser token is limited to the app's origin and lasts APPLE_BROWSER_TOKEN_LIFETIME.
+        The server token has no origin limit, lasts APPLE_SERVER_TOKEN_LIFETIME and never
+        reaches the browser.
         """
         if not self.settings.capabilities()["appleMusic"]:
             raise Problem(

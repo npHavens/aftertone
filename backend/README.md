@@ -33,6 +33,8 @@ uv run pytest -q
 uv run mypy
 ```
 
+mypy runs in strict mode. A temporary override in `pyproject.toml` relaxes the untyped-code checks for modules that aren't fully typed yet; each typing PR removes one module from it, and the last one deletes it.
+
 The lockfile pins resolved dependencies. Tests use mocked provider HTTP responses and temporary databases. Live OAuth, MusicKit authorization, Vertex recognition and real playlist creation need deliberate account acceptance testing. No actual playlists were created during implementation.
 
 Provider references: [Spotify PKCE](https://developer.spotify.com/documentation/web-api/tutorials/code-pkce-flow), [Spotify 2026 routes](https://developer.spotify.com/documentation/web-api/tutorials/february-2026-migration-guide), [Apple playlist creation](https://developer.apple.com/documentation/applemusicapi/create-a-new-library-playlist), [Google Gen AI SDK](https://googleapis.github.io/python-genai/).
