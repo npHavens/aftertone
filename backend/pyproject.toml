@@ -32,7 +32,7 @@ files = ["app"]
 
 # Temporary: each typing PR removes one module from this list, and the last one deletes the block.
 [[tool.mypy.overrides]]
-module = ["app.core", "app.main", "app.providers"]
+module = ["app.main", "app.providers"]
 disallow_untyped_defs = false
 disallow_incomplete_defs = false
 disallow_untyped_calls = false
