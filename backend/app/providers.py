@@ -6,12 +6,22 @@ import asyncio
 import re
 import time
 from pathlib import Path
+from typing import Any, Literal, TypedDict
 from urllib.parse import urlparse
 
 import httpx
 import jwt
 
-from .core import Problem
+from .core import (
+    Operation,
+    Problem,
+    PublishPayload,
+    ServiceName,
+    Session,
+    SessionData,
+    Settings,
+    Store,
+)
 
 # Spotify Development Mode has no batch track lookup, so preflight checks a few tracks at a time.
 VALIDATION_CONCURRENCY = 8
@@ -27,13 +37,57 @@ PREFLIGHT_FAILED = (
     "Track checks failed before anything was written. Review your selection and try again."
 )
 
+# A JSON object from Spotify or Apple Music. Only the fields the adapters read are relied on.
+ProviderJSON = dict[str, Any]
+TokenAudience = Literal["browser", "server"]
 
-def unavailable_track():
+
+class ProviderTrack(TypedDict):
+    """A catalog track as the API returns it.
+
+    The frontend's ProviderTrack in types/index.ts mirrors it; change both together.
+    """
+
+    id: str
+    title: str
+    artist: str
+    durationMs: int | None
+    url: str | None
+
+
+class ProviderAlbum(TypedDict):
+    """A catalog album and its playable tracks, as the API returns it.
+
+    The frontend's ProviderAlbum in types/index.ts mirrors it; change both together.
+    """
+
+    id: str
+    service: ServiceName
+    title: str
+    artist: str
+    artworkUrl: str | None
+    url: str | None
+    tracks: list[ProviderTrack]
+
+
+class CachedToken(TypedDict):
+    """A signed Apple Music developer token and when it expires, as a Unix time."""
+
+    token: str
+    expires: int
+
+
+def unavailable_track() -> Problem:
     """Return the error for a selected track the user's account can no longer play."""
     return Problem("unavailable_track", "A selected track is unavailable. Review your selection.")
 
 
-def spotify_track_available(track, track_id):
+def invalid_response() -> Problem:
+    """Return the error for a music service response that isn't a JSON object."""
+    return Problem("provider_error", "The music service returned an invalid response.", 502)
+
+
+def spotify_track_available(track: ProviderJSON, track_id: str) -> bool:
     """Return whether Spotify will play track_id, or a relinked equivalent, for this user."""
     if track.get("is_playable") is False or track.get("restrictions"):
         return False
@@ -48,15 +102,15 @@ def spotify_track_available(track, track_id):
 class Providers:
     """The Spotify and Apple Music adapters, sharing one HTTP client."""
 
-    def __init__(self, settings, store):
+    def __init__(self, settings: Settings, store: Store) -> None:
         """Open the shared HTTP client; the app closes it when it stops."""
         self.settings = settings
         self.store = store
         self.http = httpx.AsyncClient(timeout=30, follow_redirects=False)
         self.refresh_lock = asyncio.Lock()
-        self.apple_tokens = {}
+        self.apple_tokens: dict[TokenAudience, CachedToken] = {}
 
-    def developer_token(self, browser=False):
+    def developer_token(self, browser: bool = False) -> str:
         """Return a cached or newly signed Apple Music developer token.
 
         The browser token is limited to the app's origin and lasts APPLE_BROWSER_TOKEN_LIFETIME.
@@ -69,13 +123,17 @@ class Providers:
                 "Configure Apple Music developer credentials and server encryption key.",
                 503,
             )
-        audience = "browser" if browser else "server"
+        audience: TokenAudience = "browser" if browser else "server"
         cached = self.apple_tokens.get(audience)
         if cached and cached["expires"] - 300 > time.time():
             return cached["token"]
         now = int(time.time())
         lifetime = APPLE_BROWSER_TOKEN_LIFETIME if browser else APPLE_SERVER_TOKEN_LIFETIME
-        claims = {"iss": self.settings.apple_team, "iat": now, "exp": now + lifetime}
+        claims: dict[str, Any] = {
+            "iss": self.settings.apple_team,
+            "iat": now,
+            "exp": now + lifetime,
+        }
         if browser:
             # MusicKit's token is limited to this app. Server calls send no Origin header,
             # so they use an unrestricted token that never reaches the browser.
@@ -94,7 +152,7 @@ class Providers:
         self.apple_tokens[audience] = {"token": token, "expires": now + lifetime}
         return token
 
-    async def send(self, method, url, **kwargs):
+    async def send(self, method: str, url: str, **kwargs: Any) -> ProviderJSON:
         """Make an HTTP request and return its JSON body, turning failures into Problems."""
         try:
             response = await self.http.request(method, url, **kwargs)
@@ -129,13 +187,15 @@ class Providers:
                 response.status_code >= 500,
             )
         try:
-            return response.json() if response.content else {}
+            body = response.json() if response.content else {}
         except ValueError as error:
-            raise Problem(
-                "provider_error", "The music service returned an invalid response.", 502
-            ) from error
+            raise invalid_response() from error
+        # Both services answer with an object, and every caller reads it as one.
+        if not isinstance(body, dict):
+            raise invalid_response()
+        return body
 
-    def current_data(self, session):
+    def current_data(self, session: Session) -> SessionData:
         """Reload the session's data from the store, picking up a token another call refreshed."""
         current = self.store.get_by_id(session["id"])
         if not current:
@@ -145,7 +205,9 @@ class Providers:
         session["data"] = current["data"]
         return current["data"]
 
-    async def request(self, session, method, path, **kwargs):
+    async def request(
+        self, session: Session, method: str, path: str, **kwargs: Any
+    ) -> ProviderJSON:
         """Call the session's music service, first refreshing a Spotify token that's near expiry.
 
         path is relative to the service's API, or a pagination URL on the same host.
@@ -177,9 +239,11 @@ class Providers:
                             401,
                         )
                     data.update(
-                        access_token=token["access_token"],
-                        expires=time.time() + token["expires_in"],
-                        refresh_token=token.get("refresh_token", data["refresh_token"]),
+                        {
+                            "access_token": token["access_token"],
+                            "expires": time.time() + token["expires_in"],
+                            "refresh_token": token.get("refresh_token", data["refresh_token"]),
+                        }
                     )
                     self.store.save(session)
             base = "https://api.spotify.com/v1"
@@ -199,7 +263,7 @@ class Providers:
             url = base + path
         return await self.send(method, url, headers=headers, **kwargs)
 
-    def album_shape(self, item, service):
+    def album_shape(self, item: ProviderJSON, service: ServiceName) -> ProviderAlbum:
         """Convert a Spotify or Apple Music album into the app's album, with no tracks yet."""
         if service == "spotify":
             return {
@@ -223,7 +287,7 @@ class Providers:
             "tracks": [],
         }
 
-    def track_shape(self, track, service):
+    def track_shape(self, track: ProviderJSON, service: ServiceName) -> ProviderTrack:
         """Convert a Spotify or Apple Music track into the app's track."""
         if service == "spotify":
             return {
@@ -242,7 +306,7 @@ class Providers:
             "url": attributes.get("url"),
         }
 
-    def playable_track(self, track, service):
+    def playable_track(self, track: ProviderJSON, service: ServiceName) -> bool:
         """Return whether preflight would accept this album track."""
         # Offer only what preflight will accept, so a confirmed album can always be published.
         if service == "spotify":
@@ -250,7 +314,7 @@ class Providers:
         # Album track lists can include music videos, which are not playlist songs.
         return track.get("type") == "songs" and bool(track.get("attributes", {}).get("playParams"))
 
-    async def search(self, session, q, offset=0):
+    async def search(self, session: Session, q: str, offset: int = 0) -> list[ProviderAlbum]:
         """Search the session's catalog and return up to 10 albums, starting at offset."""
         service = session["data"]["service"]
         if service == "spotify":
@@ -271,7 +335,7 @@ class Providers:
             items = result.get("results", {}).get("albums", {}).get("data", [])
         return [self.album_shape(item, service) for item in items]
 
-    async def album(self, session, album_id):
+    async def album(self, session: Session, album_id: str) -> ProviderAlbum:
         """Return an album with its playable tracks, reading at most 100 pages of tracks."""
         if not re.fullmatch(r"[A-Za-z0-9.\-]+", album_id):
             raise Problem("invalid_id", "Invalid catalog album ID.")
@@ -302,14 +366,14 @@ class Providers:
             page = await self.request(session, "GET", page["next"])
         raise Problem("provider_error", "Album track pagination exceeded the safety limit.", 502)
 
-    async def validate_tracks(self, session, ids):
+    async def validate_tracks(self, session: Session, ids: list[str]) -> None:
         """Check that every track is still available, raising the earliest track's failure."""
         # The workers share one list of tracks, so each finished check starts the next one and a
         # slow track never holds back the ones after it.
         tracks = iter(enumerate(ids))
-        failures = []
+        failures: list[tuple[int, BaseException]] = []
 
-        async def worker():
+        async def worker() -> None:
             for index, track_id in tracks:
                 # After a failure no new check starts.
                 if failures:
@@ -337,7 +401,7 @@ class Providers:
             _, error = min(failures)
             raise error
 
-    async def validate_track(self, session, track_id):
+    async def validate_track(self, session: Session, track_id: str) -> None:
         """Raise unavailable_track unless the catalog still offers this song to the user."""
         if session["data"]["service"] == "spotify":
             # Without a market, Spotify omits is_playable and restrictions entirely.
@@ -360,13 +424,13 @@ class Providers:
         ):
             raise unavailable_track()
 
-    def finish(self, op, **changes):
-        """Apply the changes to an operation, save it and return it."""
-        op.update(changes)
+    def fail_preflight(self, op: Operation, *, code: str, message: str) -> Operation:
+        """Mark an operation failed before any write, unlocking the draft; save and return it."""
+        op.update({"status": "failed", "code": code, "message": message})
         self.store.save_operation(op)
         return op
 
-    async def publish(self, session, op, payload):
+    async def publish(self, session: Session, op: Operation, payload: PublishPayload) -> Operation:
         """Check the tracks, create the playlist and add them, saving progress after each write.
 
         A failed track check, or a definite rejection before the playlist exists, marks the
@@ -377,12 +441,12 @@ class Providers:
         try:
             await self.validate_tracks(session, payload["trackIds"])
         except Problem as error:
-            return self.finish(op, status="failed", message=error.message, code=error.code)
+            return self.fail_preflight(op, code=error.code, message=error.message)
         except asyncio.CancelledError:
-            self.finish(op, status="failed", code="cancelled", message=PREFLIGHT_FAILED)
+            self.fail_preflight(op, code="cancelled", message=PREFLIGHT_FAILED)
             raise
         except Exception:
-            return self.finish(op, status="failed", code="provider_error", message=PREFLIGHT_FAILED)
+            return self.fail_preflight(op, code="provider_error", message=PREFLIGHT_FAILED)
         service = session["data"]["service"]
         try:
             if service == "spotify":
@@ -437,15 +501,15 @@ class Providers:
                     "provider_rejected",
                 }
             ):
-                op.update(status="failed", message=error.message, code=error.code)
+                op.update({"status": "failed", "code": error.code, "message": error.message})
             else:
-                op.update(status="needs_attention", message=UNCERTAIN_PUBLISH)
+                op.update({"status": "needs_attention", "message": UNCERTAIN_PUBLISH})
         except asyncio.CancelledError:
-            op.update(status="needs_attention", message=UNCERTAIN_PUBLISH)
+            op.update({"status": "needs_attention", "message": UNCERTAIN_PUBLISH})
             raise
         except Exception:
             # Any other error may have followed a write, so the outcome is unknown.
-            op.update(status="needs_attention", message=UNCERTAIN_PUBLISH)
+            op.update({"status": "needs_attention", "message": UNCERTAIN_PUBLISH})
         finally:
             self.store.save_operation(op)
         return op
