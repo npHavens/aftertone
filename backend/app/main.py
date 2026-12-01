@@ -67,6 +67,26 @@ class RecognitionResult(TypedDict):
     evidence: str
 
 
+class AlbumSearchResult(TypedDict):
+    """A page of catalog search results. components/album/MatchSearch.tsx types it inline."""
+
+    albums: list[ProviderAlbum]
+
+
+class MusicKitApp(TypedDict):
+    """The app name and build MusicKit shows when the user authorizes Apple Music."""
+
+    name: str
+    build: str
+
+
+class MusicKitConfig(TypedDict):
+    """What the page passes to MusicKit.configure. app/page.tsx types it inline."""
+
+    developerToken: str
+    app: MusicKitApp
+
+
 def normalize_image(raw: bytes) -> bytes:
     """Check an upload and return it as an upright RGB JPEG of at most 2048 pixels a side.
 
@@ -100,7 +120,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     The store and the provider HTTP client open when the app starts and close when it stops.
     """
     settings = settings or Settings.env()
-    # Assigned when the app starts; FastAPI handles no request before that.
+    # Assigned by the lifespan, so requests need a server that runs it, as uvicorn and
+    # `with TestClient(app)` do.
     store: Store
     providers: Providers
     gemini: genai.Client | None = None
@@ -178,7 +199,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         401,
                     ),
                 )
-            if not secrets.compare_digest(request.headers.get("x-csrf-token", ""), session["csrf"]):
+            # Compare bytes: compare_digest raises TypeError on a str with non-ASCII characters.
+            sent = request.headers.get("x-csrf-token", "").encode()
+            if not secrets.compare_digest(sent, session["csrf"].encode()):
                 return await problem_handler(
                     request, Problem("csrf_failed", "Refresh the page and try again.", 403)
                 )
@@ -294,7 +317,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if (
             not oauth
             or not state
-            or not secrets.compare_digest(state, oauth["state"])
+            or not secrets.compare_digest(state.encode(), oauth["state"].encode())
             or oauth["expires"] < time.time()
         ):
             return connection_return("expired")
@@ -334,7 +357,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return response
 
     @app.get("/api/auth/apple/developer-token", response_model=None)
-    async def apple_token(request: Request) -> dict[str, object]:
+    async def apple_token(request: Request) -> MusicKitConfig:
         session = session_for(request, False)
         # The page fetches this on every load when Apple Music is configured, so it doesn't count
         # against sign-in attempts.
@@ -373,9 +396,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return response
 
     @app.get("/api/albums/search", response_model=None)
-    async def search(
-        request: Request, q: str, offset: int = 0
-    ) -> dict[Literal["albums"], list[ProviderAlbum]]:
+    async def search(request: Request, q: str, offset: int = 0) -> AlbumSearchResult:
         if not q.strip() or len(q) > 300 or offset < 0 or offset > 1000:
             raise Problem("invalid_request", "Enter an album or artist name, up to 300 characters.")
         session = session_for(request)

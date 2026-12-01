@@ -54,6 +54,7 @@ export function MatchSearch({
     setMessage('Searching your music service…');
 
     try {
+      // Mirrors AlbumSearchResult in backend/app/main.py.
       const result = await api<{ albums: ProviderAlbum[] }>(
         `/albums/search?q=${encodeURIComponent(trimmed)}`,
         { signal: request.signal },
