@@ -82,6 +82,11 @@ def unavailable_track() -> Problem:
     return Problem("unavailable_track", "A selected track is unavailable. Review your selection.")
 
 
+def invalid_response() -> Problem:
+    """Return the error for a music service response that isn't a JSON object."""
+    return Problem("provider_error", "The music service returned an invalid response.", 502)
+
+
 def spotify_track_available(track: ProviderJSON, track_id: str) -> bool:
     """Return whether Spotify will play track_id, or a relinked equivalent, for this user."""
     if track.get("is_playable") is False or track.get("restrictions"):
@@ -182,11 +187,13 @@ class Providers:
                 response.status_code >= 500,
             )
         try:
-            return response.json() if response.content else {}
+            body = response.json() if response.content else {}
         except ValueError as error:
-            raise Problem(
-                "provider_error", "The music service returned an invalid response.", 502
-            ) from error
+            raise invalid_response() from error
+        # Both services answer with an object, and every caller reads it as one.
+        if not isinstance(body, dict):
+            raise invalid_response()
+        return body
 
     def current_data(self, session: Session) -> SessionData:
         """Reload the session's data from the store, picking up a token another call refreshed."""
@@ -417,7 +424,7 @@ class Providers:
         ):
             raise unavailable_track()
 
-    def fail_preflight(self, op: Operation, code: str, message: str) -> Operation:
+    def fail_preflight(self, op: Operation, *, code: str, message: str) -> Operation:
         """Mark an operation failed before any write, unlocking the draft; save and return it."""
         op.update({"status": "failed", "code": code, "message": message})
         self.store.save_operation(op)
@@ -434,12 +441,12 @@ class Providers:
         try:
             await self.validate_tracks(session, payload["trackIds"])
         except Problem as error:
-            return self.fail_preflight(op, error.code, error.message)
+            return self.fail_preflight(op, code=error.code, message=error.message)
         except asyncio.CancelledError:
-            self.fail_preflight(op, "cancelled", PREFLIGHT_FAILED)
+            self.fail_preflight(op, code="cancelled", message=PREFLIGHT_FAILED)
             raise
         except Exception:
-            return self.fail_preflight(op, "provider_error", PREFLIGHT_FAILED)
+            return self.fail_preflight(op, code="provider_error", message=PREFLIGHT_FAILED)
         service = session["data"]["service"]
         try:
             if service == "spotify":

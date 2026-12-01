@@ -18,6 +18,7 @@ from PIL import Image
 
 from app.core import Problem, RateLimiter, Settings, Store
 from app.main import COOKIE, create_app, normalize_image
+from app.providers import PREFLIGHT_FAILED, UNCERTAIN_PUBLISH
 
 ORIGIN = "http://127.0.0.1:3000"
 
@@ -514,6 +515,18 @@ def test_apple_expired_authorization_requests_reconnect(setup):
     assert response.json()["code"] == "provider_authorization"
 
 
+@pytest.mark.parametrize("body", [b"[]", b"null", b'"ok"', b"not json"])
+def test_a_provider_response_that_is_not_a_json_object_is_a_provider_error(setup, body):
+    app, client = setup
+    connect(app, client)
+    app.state.providers.http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=body))
+    )
+    response = client.get("/api/albums/search?q=test")
+    assert response.status_code == 502
+    assert response.json()["code"] == "provider_error"
+
+
 def test_catalog_mismatch_is_failed_before_write(setup):
     app, client = setup
     connect(app, client)
@@ -912,11 +925,18 @@ def test_cancelling_a_publish_during_preflight_waits_for_running_checks(setup, m
     monkeypatch.setattr(providers, "validate_track", validate_track)
     assert asyncio.run(cancel_publish()) == 0
     stored = store.get_operation(op["id"], session["id"])
-    assert (stored["status"], stored["code"]) == ("failed", "cancelled")
+    assert (stored["status"], stored["code"], stored["message"]) == (
+        "failed",
+        "cancelled",
+        PREFLIGHT_FAILED,
+    )
 
 
-@pytest.mark.parametrize("phase, expected", [("preflight", "failed"), ("write", "needs_attention")])
-def test_unexpected_errors_never_leave_a_publish_processing(setup, phase, expected):
+@pytest.mark.parametrize(
+    "phase, expected, message",
+    [("preflight", "failed", PREFLIGHT_FAILED), ("write", "needs_attention", UNCERTAIN_PUBLISH)],
+)
+def test_unexpected_errors_never_leave_a_publish_processing(setup, phase, expected, message):
     app, client = setup
     connect(app, client)
 
@@ -935,7 +955,7 @@ def test_unexpected_errors_never_leave_a_publish_processing(setup, phase, expect
     )
     assert response.json()["status"] == expected
     stored = client.get("/api/playlist-operations/" + response.json()["id"]).json()
-    assert stored["status"] == expected
+    assert (stored["status"], stored["message"]) == (expected, message)
 
 
 def test_publish_record_lasts_as_long_as_the_session(tmp_path, monkeypatch):
