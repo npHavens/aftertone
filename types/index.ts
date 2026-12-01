@@ -37,6 +37,7 @@ export interface PlaylistState {
 }
 
 // Real provider contracts. Legacy prototype types above are isolated from this flow.
+// ProviderTrack and ProviderAlbum mirror the TypedDicts in backend/app/providers.py; change both together.
 export interface ProviderTrack {
   id: string;
   title: string;
