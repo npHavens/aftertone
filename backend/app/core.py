@@ -8,17 +8,89 @@ import os
 import secrets
 import sqlite3
 import time
+from collections.abc import Hashable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal, NotRequired, Self, TypedDict
 
 from cryptography.fernet import Fernet
 from dotenv import load_dotenv
+
+ServiceName = Literal["spotify", "apple-music"]
+OperationStatus = Literal["processing", "completed", "failed", "needs_attention"]
+
+
+class OAuthState(TypedDict):
+    """Spotify sign-in state, kept in the session from the login redirect until the callback."""
+
+    state: str
+    verifier: str
+    expires: float
+
+
+class SessionData(TypedDict, total=False):
+    """The encrypted part of a session: the connected service's credentials, if any.
+
+    A Spotify session has access_token, refresh_token and expires (a Unix time). An Apple Music
+    session has user_token and storefront. oauth holds a Spotify sign-in that hasn't reached
+    its callback yet.
+    """
+
+    service: ServiceName
+    oauth: OAuthState
+    access_token: str
+    refresh_token: str
+    expires: float
+    user_token: str
+    storefront: str
+
+
+class Session(TypedDict):
+    """A stored session. Its id is the digest of the cookie value, never the value itself."""
+
+    id: str
+    csrf: str
+    data: SessionData
+
+
+class PublishPayload(TypedDict):
+    """The playlist a publish creates: main.Playlist with its name trimmed and duplicates dropped.
+
+    The store digests it to spot a publish key reused for a different playlist, so a field
+    added to Playlist belongs here too.
+    """
+
+    name: str
+    trackIds: list[str]
+
+
+class Operation(TypedDict):
+    """A publish operation, as the store keeps it and the API returns it.
+
+    The frontend's PlaylistOperation in types/index.ts mirrors it; change both together.
+    """
+
+    id: str
+    status: OperationStatus
+    addedCount: int
+    code: NotRequired[str]
+    message: NotRequired[str]
+    playlistId: NotRequired[str]
+    playlistUrl: NotRequired[str | None]
+
+
+class Capabilities(TypedDict):
+    """Which features are configured; the frontend shows setup states for the rest."""
+
+    spotify: bool
+    appleMusic: bool
+    recognition: bool
 
 
 class Problem(Exception):
     """An error the API returns to the browser as JSON, with a stable code."""
 
-    def __init__(self, code, message, status=400, retryable=False):
+    def __init__(self, code: str, message: str, status: int = 400, retryable: bool = False) -> None:
         """Set the code, the user-facing message, the HTTP status and whether a retry can help.
 
         write_not_started is set when the error came before any provider write, such as a failed
@@ -50,7 +122,7 @@ class Settings:
     ttl: int = 86400
 
     @classmethod
-    def env(cls):
+    def env(cls) -> Self:
         """Read backend/.env without overriding variables already set, then build settings."""
         load_dotenv(Path(__file__).resolve().parents[1] / ".env")
         return cls(
@@ -69,8 +141,8 @@ class Settings:
             ttl=int(os.getenv("SESSION_TTL_SECONDS", "86400")),
         )
 
-    def capabilities(self):
-        """Report which features are configured; the frontend shows setup states for the rest."""
+    def capabilities(self) -> Capabilities:
+        """Report which features are configured."""
         key = bool(self.encryption_key)
         return {
             "spotify": key
@@ -86,7 +158,7 @@ class Settings:
 class Store:
     """Sessions and publish operations in local SQLite, with session data encrypted at rest."""
 
-    def __init__(self, settings):
+    def __init__(self, settings: Settings) -> None:
         """Open the database, drop expired sessions and flag publishes a restart interrupted.
 
         An interrupted publish becomes needs_attention, because its writes can't be replayed.
@@ -117,19 +189,17 @@ class Store:
         self.db.execute("DELETE FROM operations WHERE owner NOT IN (SELECT id FROM sessions)")
         # A process interrupted during a write cannot safely replay it on startup.
         for row in self.db.execute("SELECT id,data FROM operations").fetchall():
-            data = json.loads(row["data"])
-            if data["status"] == "processing":
-                data.update(
-                    status="needs_attention",
-                    message=(
-                        "The local server stopped during publishing. Check your music library "
-                        "before creating another playlist."
-                    ),
+            operation: Operation = json.loads(row["data"])
+            if operation["status"] == "processing":
+                operation["status"] = "needs_attention"
+                operation["message"] = (
+                    "The local server stopped during publishing. Check your music library "
+                    "before creating another playlist."
                 )
-                self.save_operation(data)
+                self.save_operation(operation)
 
     @staticmethod
-    def digest(raw):
+    def digest(raw: str) -> str:
         """Return a string's SHA-256 hex digest.
 
         It names stored sessions after their cookie, detects a changed publish payload and
@@ -137,27 +207,36 @@ class Store:
         """
         return hashlib.sha256(raw.encode()).hexdigest()
 
-    def create(self, data=None):
+    def create(self, data: SessionData | None = None) -> tuple[str, Session]:
         """Create a session and return its raw cookie value with the stored session."""
-        raw, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-        sid = self.digest(raw)
+        raw = secrets.token_urlsafe(32)
+        session: Session = {
+            "id": self.digest(raw),
+            "csrf": secrets.token_urlsafe(32),
+            "data": data or {},
+        }
         self.db.execute(
             "INSERT INTO sessions VALUES (?,?,?,?)",
-            (sid, time.time() + self.settings.ttl, csrf, self.encrypt(data or {})),
+            (
+                session["id"],
+                time.time() + self.settings.ttl,
+                session["csrf"],
+                self.encrypt(session["data"]),
+            ),
         )
-        return raw, {"id": sid, "csrf": csrf, "data": data or {}}
+        return raw, session
 
-    def encrypt(self, data):
+    def encrypt(self, data: SessionData) -> str:
         """Serialize session data as JSON and encrypt it with the store's key."""
         return self.cipher.encrypt(json.dumps(data).encode()).decode()
 
-    def get(self, raw):
+    def get(self, raw: str | None) -> Session | None:
         """Return the live session for a raw cookie value, or None."""
         if not raw:
             return None
         return self.get_by_id(self.digest(raw))
 
-    def get_by_id(self, sid):
+    def get_by_id(self, sid: str) -> Session | None:
         """Return the live session with this ID, or None if it expired or can't be decrypted."""
         row = self.db.execute(
             "SELECT * FROM sessions WHERE id=? AND expires>?", (sid, time.time())
@@ -173,25 +252,27 @@ class Store:
         except Exception:
             return None
 
-    def save(self, session):
+    def save(self, session: Session) -> None:
         """Encrypt and store the session's data; its expiry doesn't change."""
         self.db.execute(
             "UPDATE sessions SET data=? WHERE id=?", (self.encrypt(session["data"]), session["id"])
         )
 
-    def delete(self, sid):
+    def delete(self, sid: str) -> None:
         """Delete a session and its publish operations."""
         self.db.execute("DELETE FROM sessions WHERE id=?", (sid,))
         self.db.execute("DELETE FROM operations WHERE owner=?", (sid,))
 
-    def begin_operation(self, owner, idem, payload):
+    def begin_operation(
+        self, owner: str, idem: str, payload: PublishPayload
+    ) -> tuple[Operation, bool]:
         """Start a publish under an idempotency key, or return the one the key already started.
 
         Returns the operation and whether it was created. Reusing a key for a different payload
         raises idempotency_conflict, and reusing an expired one raises operation_expired.
         """
         digest = self.digest(json.dumps(payload, sort_keys=True, separators=(",", ":")))
-        op = {"id": secrets.token_urlsafe(18), "status": "processing", "addedCount": 0}
+        op: Operation = {"id": secrets.token_urlsafe(18), "status": "processing", "addedCount": 0}
         self.db.execute("BEGIN IMMEDIATE")
         try:
             existing = self.db.execute(
@@ -226,7 +307,7 @@ class Store:
                 self.db.execute("ROLLBACK")
             raise
 
-    def get_operation(self, op_id, owner):
+    def get_operation(self, op_id: str, owner: str) -> Operation | None:
         """Return the owner's unexpired publish operation, or None."""
         row = self.db.execute(
             "SELECT data FROM operations WHERE id=? AND owner=? AND expires>?",
@@ -234,7 +315,7 @@ class Store:
         ).fetchone()
         return json.loads(row["data"]) if row else None
 
-    def save_operation(self, op):
+    def save_operation(self, op: Operation) -> None:
         """Overwrite the stored state of a publish operation."""
         self.db.execute("UPDATE operations SET data=? WHERE id=?", (json.dumps(op), op["id"]))
 
@@ -242,13 +323,13 @@ class Store:
 class RateLimiter:
     """In-memory sliding-window request counts per key."""
 
-    def __init__(self, window=60):
+    def __init__(self, window: float = 60) -> None:
         """Count requests over a window of this many seconds."""
         self.window = window
-        self.hits = {}
+        self.hits: dict[Hashable, list[float]] = {}
         self.pruned_at = float("-inf")
 
-    def hit(self, key, maximum, now=None):
+    def hit(self, key: Hashable, maximum: int, now: float | None = None) -> None:
         """Record a request, raising rate_limited if the key already has maximum in the window."""
         now = time.monotonic() if now is None else now
         # Once per window, drop keys whose newest hit left it, so abandoned sessions don't

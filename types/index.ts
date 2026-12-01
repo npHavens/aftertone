@@ -82,11 +82,14 @@ export interface ScanItem {
   excludedTrackIds?: string[];
 }
 
+// Mirrors Operation in backend/app/core.py; change both together.
 export interface PlaylistOperation {
   id: string;
   status: 'completed' | 'needs_attention' | 'failed' | 'processing';
   playlistId?: string;
-  playlistUrl?: string;
+  // null when the music service didn't return a link.
+  playlistUrl?: string | null;
   addedCount: number;
+  code?: string;
   message?: string;
 }

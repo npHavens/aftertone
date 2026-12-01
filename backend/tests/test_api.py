@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from google import genai
 from PIL import Image
 
-from app.core import Problem, RateLimiter, Settings
+from app.core import Problem, RateLimiter, Settings, Store
 from app.main import COOKIE, create_app, normalize_image
 
 ORIGIN = "http://127.0.0.1:3000"
@@ -85,6 +85,34 @@ def test_credentials_encrypted_expired_and_tampered(setup):
     assert client.get("/api/session").json()["authenticated"] is False
     client.cookies.set(COOKIE, "tampered")
     assert client.get("/api/session").json()["authenticated"] is False
+
+
+def test_restart_flags_interrupted_publishes_and_leaves_finished_ones(tmp_path):
+    settings = Settings(
+        store_path=str(tmp_path / "store.sqlite3"),
+        encryption_key=Fernet.generate_key().decode(),
+    )
+    store = Store(settings)
+    _, session = store.create({"service": "spotify"})
+    operation_ids = {}
+    for status in ("processing", "completed", "failed"):
+        operation, _ = store.begin_operation(
+            session["id"], "publish-" + status, {"name": status, "trackIds": ["track1"]}
+        )
+        operation["status"] = status
+        store.save_operation(operation)
+        operation_ids[status] = operation["id"]
+    store.db.close()
+
+    restarted = Store(settings)
+    interrupted = restarted.get_operation(operation_ids["processing"], session["id"])
+    assert interrupted["status"] == "needs_attention"
+    assert "stopped during publishing" in interrupted["message"]
+    for status in ("completed", "failed"):
+        finished = restarted.get_operation(operation_ids[status], session["id"])
+        assert finished["status"] == status
+        assert "message" not in finished
+    restarted.db.close()
 
 
 def test_oauth_state_is_one_use(setup):
