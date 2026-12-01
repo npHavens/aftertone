@@ -12,6 +12,7 @@ import pytest
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from google import genai
 from PIL import Image
@@ -70,6 +71,24 @@ def test_cookie_csrf_and_disconnect(setup):
         == 403
     )
     assert client.delete("/api/session", headers=headers).status_code == 200
+
+
+def test_a_non_ascii_csrf_token_is_rejected_rather_than_a_server_error(setup):
+    _, client = setup
+    client.get("/api/session")
+    # Starlette decodes header bytes as Latin-1, so this arrives as "é".
+    response = client.delete("/api/session", headers={"Origin": ORIGIN, "X-CSRF-Token": b"\xe9"})
+    assert response.status_code == 403
+    assert response.json()["code"] == "csrf_failed"
+
+
+def test_every_route_returns_what_its_handler_built(setup):
+    app, _ = setup
+    # A response model would validate each response and drop keys its type doesn't declare.
+    routes = [route for route in app.routes if isinstance(route, APIRoute)]
+    assert routes
+    for route in routes:
+        assert route.response_model is None, route.path
 
 
 def test_credentials_encrypted_expired_and_tampered(setup):
@@ -229,6 +248,41 @@ def test_spotify_callback_failures_return_to_the_app(setup, status, body):
     )
     assert response.headers["location"] == ORIGIN + "/?connection=failed"
     assert client.get("/api/session").json()["authenticated"] is False
+
+
+@pytest.mark.parametrize("case", ["replayed", "wrong_state", "non_ascii_state", "stale"])
+def test_spotify_callback_with_unusable_state_is_expired_and_consumes_it(setup, case):
+    app, client = setup
+    state = start_spotify_login(app, client)
+    exchanges = []
+
+    def upstream(request):
+        exchanges.append(request)
+        return httpx.Response(400, json={"error": "invalid_grant"})
+
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    if case == "replayed":
+        # The first callback consumes the state, even though the code exchange then fails.
+        client.get(
+            "/api/auth/spotify/callback",
+            params={"state": state, "code": "auth-code"},
+            follow_redirects=False,
+        )
+    if case == "stale":
+        session = app.state.store.get(client.cookies.get(COOKIE))
+        session["data"]["oauth"]["expires"] = time.time() - 1
+        app.state.store.save(session)
+    response = client.get(
+        "/api/auth/spotify/callback",
+        params={
+            "state": {"wrong_state": "wrong", "non_ascii_state": "\u00e9"}.get(case, state),
+            "code": "auth-code",
+        },
+        follow_redirects=False,
+    )
+    assert response.headers["location"] == ORIGIN + "/?connection=expired"
+    assert len(exchanges) == (1 if case == "replayed" else 0)
+    assert "oauth" not in app.state.store.get(client.cookies.get(COOKIE))["data"]
 
 
 def test_spotify_callback_without_a_session_returns_to_the_app(setup):
@@ -1224,9 +1278,11 @@ def test_unidentifiable_photo_skips_the_catalog(recognition):
     assert catalog_calls == []
 
 
-def test_invalid_model_output_is_a_retryable_recognition_failure(recognition):
+# response.text is None when the reply has no candidates or parts, as with a blocked prompt.
+@pytest.mark.parametrize("reply", ["not json", None])
+def test_invalid_model_output_is_a_retryable_recognition_failure(recognition, reply):
     client, model = recognition
-    model.reply = "not json"
+    model.reply = reply
     response = recognize(client)
     assert response.status_code == 502
     assert response.json()["code"] == "recognition_unavailable"

@@ -61,6 +61,7 @@ export default function Home() {
     if (!kitLoaded || !session?.capabilities.appleMusic) return;
     let cancelled = false;
 
+    // Mirrors MusicKitConfig in backend/app/main.py.
     void api<{ developerToken: string; app: { name: string; build: string } }>(
       '/auth/apple/developer-token',
     )

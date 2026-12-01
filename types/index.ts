@@ -65,6 +65,8 @@ export interface Session {
   setupRequired: string[];
 }
 
+// Mirrors RecognitionResult in backend/app/main.py, which also sends an unread source field;
+// change both together.
 export interface RecognitionResult {
   outcome: 'needs_review' | 'unrecognized';
   candidates: ProviderAlbum[];
