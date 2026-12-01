@@ -33,7 +33,7 @@ uv run pytest -q
 uv run mypy
 ```
 
-mypy runs in strict mode. A temporary override in `pyproject.toml` relaxes the untyped-code checks for modules that aren't fully typed yet; each typing PR removes one module from it, and the last one deletes it.
+mypy runs in strict mode on `app/`, with no per-module exceptions, so new backend code needs full type annotations.
 
 The lockfile pins resolved dependencies. Tests use mocked provider HTTP responses and temporary databases. Live OAuth, MusicKit authorization, Vertex recognition and real playlist creation need deliberate account acceptance testing. No actual playlists were created during implementation.
 

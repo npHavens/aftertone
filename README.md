@@ -35,7 +35,7 @@ VS Code workspace settings enable **format on save** and safe **fixes on save**:
 - Prettier formats TypeScript, JavaScript, CSS, JSON and Markdown.
 - ESLint checks Next.js, React and TypeScript.
 - Ruff formats and lints Python, including import organization, bug patterns and docstrings.
-- mypy type-checks the backend in strict mode. Until each module is fully typed, a temporary override in `backend/pyproject.toml` relaxes only the untyped-code checks for it.
+- mypy type-checks the backend in strict mode.
 
 Recommended extensions are in `.vscode/extensions.json`: ESLint, Prettier, Python, Ruff and Mypy Type Checker. The Python interpreter points to `backend/.venv`, and the Testing view runs the backend's pytest suite. Auto-fixes run on explicit save; findings that need a judgment call remain visible. Prettier and ESLint use separate responsibilities, with `eslint-config-prettier` preventing style conflicts.
 

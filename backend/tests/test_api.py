@@ -231,6 +231,38 @@ def test_spotify_callback_failures_return_to_the_app(setup, status, body):
     assert client.get("/api/session").json()["authenticated"] is False
 
 
+@pytest.mark.parametrize("case", ["replayed", "wrong_state", "stale"])
+def test_spotify_callback_with_unusable_state_is_expired_and_consumes_it(setup, case):
+    app, client = setup
+    state = start_spotify_login(app, client)
+    exchanges = []
+
+    def upstream(request):
+        exchanges.append(request)
+        return httpx.Response(400, json={"error": "invalid_grant"})
+
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    if case == "replayed":
+        # The first callback consumes the state, even though the code exchange then fails.
+        client.get(
+            "/api/auth/spotify/callback",
+            params={"state": state, "code": "auth-code"},
+            follow_redirects=False,
+        )
+    if case == "stale":
+        session = app.state.store.get(client.cookies.get(COOKIE))
+        session["data"]["oauth"]["expires"] = time.time() - 1
+        app.state.store.save(session)
+    response = client.get(
+        "/api/auth/spotify/callback",
+        params={"state": "wrong" if case == "wrong_state" else state, "code": "auth-code"},
+        follow_redirects=False,
+    )
+    assert response.headers["location"] == ORIGIN + "/?connection=expired"
+    assert len(exchanges) == (1 if case == "replayed" else 0)
+    assert "oauth" not in app.state.store.get(client.cookies.get(COOKIE))["data"]
+
+
 def test_spotify_callback_without_a_session_returns_to_the_app(setup):
     _, client = setup
     response = client.get(
