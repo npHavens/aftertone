@@ -1136,6 +1136,46 @@ def test_apple_tokens_limit_the_browser_origin_and_are_reused(tmp_path):
         assert providers.developer_token(browser=True) == browser
 
 
+def test_browser_token_is_reused_while_most_of_its_lifetime_remains(tmp_path, monkeypatch):
+    settings, _ = apple_settings(tmp_path)
+    with TestClient(create_app(settings)) as client:
+        providers = client.app.state.providers
+        now = 1_000_000.0
+        monkeypatch.setattr(time, "time", lambda: now)
+        first = providers.developer_token(browser=True)
+        now += 14 * 86400
+        assert providers.developer_token(browser=True) == first
+
+
+def test_browser_token_is_signed_again_well_before_it_expires(tmp_path, monkeypatch):
+    # MusicKit keeps its token for the life of the page, so a new page must get a fresh one.
+    settings, _ = apple_settings(tmp_path)
+    with TestClient(create_app(settings)) as client:
+        providers = client.app.state.providers
+        now = 1_000_000.0
+        monkeypatch.setattr(time, "time", lambda: now)
+        first = providers.developer_token(browser=True)
+        now += 16 * 86400
+        second = providers.developer_token(browser=True)
+        assert second != first
+        assert claims(second)["exp"] - now == 30 * 86400
+
+
+def test_server_token_is_reused_until_five_minutes_before_it_expires(tmp_path, monkeypatch):
+    settings, _ = apple_settings(tmp_path)
+    with TestClient(create_app(settings)) as client:
+        providers = client.app.state.providers
+        now = 1_000_000.0
+        monkeypatch.setattr(time, "time", lambda: now)
+        first = providers.developer_token()
+        now += 3600 - 301
+        assert providers.developer_token() == first
+        now += 2
+        second = providers.developer_token()
+        assert second != first
+        assert claims(second)["exp"] - now == 3600
+
+
 def test_apple_connection_creates_a_session_with_the_server_token(tmp_path):
     settings, _ = apple_settings(tmp_path)
     with TestClient(create_app(settings)) as client:

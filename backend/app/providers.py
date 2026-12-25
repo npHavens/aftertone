@@ -26,9 +26,14 @@ from .core import (
 # Spotify Development Mode has no batch track lookup, so preflight checks a few tracks at a time.
 VALIDATION_CONCURRENCY = 8
 APPLE_SERVER_TOKEN_LIFETIME = 3600
+# Server calls use the token at once, so it's reused until five minutes before it expires.
+APPLE_SERVER_TOKEN_MIN_REMAINING = 300
 # MusicKit can't swap a configured token, so the origin-limited browser token must outlast
 # any open page. Apple allows developer tokens up to six months.
 APPLE_BROWSER_TOKEN_LIFETIME = 30 * 86400
+# The browser token is signed again once half its lifetime has passed, so every page starts
+# MusicKit with at least 15 days left.
+APPLE_BROWSER_TOKEN_MIN_REMAINING = APPLE_BROWSER_TOKEN_LIFETIME // 2
 UNCERTAIN_PUBLISH = (
     "Publishing may have partially succeeded. Check your music library before trying a new "
     "publish. This operation will not replay any writes."
@@ -115,7 +120,8 @@ class Providers:
 
         The browser token is limited to the app's origin and lasts APPLE_BROWSER_TOKEN_LIFETIME.
         The server token has no origin limit, lasts APPLE_SERVER_TOKEN_LIFETIME and never
-        reaches the browser.
+        reaches the browser. A cached token is reused only while more of its lifetime remains
+        than its audience's MIN_REMAINING constant.
         """
         if not self.settings.capabilities()["appleMusic"]:
             raise Problem(
@@ -124,11 +130,14 @@ class Providers:
                 503,
             )
         audience: TokenAudience = "browser" if browser else "server"
+        lifetime = APPLE_BROWSER_TOKEN_LIFETIME if browser else APPLE_SERVER_TOKEN_LIFETIME
+        min_remaining = (
+            APPLE_BROWSER_TOKEN_MIN_REMAINING if browser else APPLE_SERVER_TOKEN_MIN_REMAINING
+        )
         cached = self.apple_tokens.get(audience)
-        if cached and cached["expires"] - 300 > time.time():
+        if cached and cached["expires"] - min_remaining > time.time():
             return cached["token"]
         now = int(time.time())
-        lifetime = APPLE_BROWSER_TOKEN_LIFETIME if browser else APPLE_SERVER_TOKEN_LIFETIME
         claims: dict[str, Any] = {
             "iss": self.settings.apple_team,
             "iat": now,
