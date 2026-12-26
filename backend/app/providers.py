@@ -6,7 +6,7 @@ import asyncio
 import re
 import time
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Any, TypedDict
 from urllib.parse import urlparse
 
 import httpx
@@ -26,8 +26,11 @@ from .core import (
 # Spotify Development Mode has no batch track lookup, so preflight checks a few tracks at a time.
 VALIDATION_CONCURRENCY = 8
 APPLE_SERVER_TOKEN_LIFETIME = 3600
-# MusicKit can't swap a configured token, so the origin-limited browser token must outlast
-# any open page. Apple allows developer tokens up to six months.
+# Server calls use the token at once, so it's reused until five minutes before it expires.
+APPLE_SERVER_TOKEN_MIN_REMAINING = 300
+# MusicKit can't swap a configured token, so each page gets a newly signed origin-limited
+# browser token that lasts 30 days; a page left open longer needs a reload. Apple allows
+# developer tokens up to six months.
 APPLE_BROWSER_TOKEN_LIFETIME = 30 * 86400
 UNCERTAIN_PUBLISH = (
     "Publishing may have partially succeeded. Check your music library before trying a new "
@@ -39,7 +42,6 @@ PREFLIGHT_FAILED = (
 
 # A JSON object from Spotify or Apple Music. Only the fields the adapters read are relied on.
 ProviderJSON = dict[str, Any]
-TokenAudience = Literal["browser", "server"]
 
 
 class ProviderTrack(TypedDict):
@@ -70,7 +72,7 @@ class ProviderAlbum(TypedDict):
     tracks: list[ProviderTrack]
 
 
-class CachedToken(TypedDict):
+class SignedToken(TypedDict):
     """A signed Apple Music developer token and when it expires, as a Unix time."""
 
     token: str
@@ -108,14 +110,15 @@ class Providers:
         self.store = store
         self.http = httpx.AsyncClient(timeout=30, follow_redirects=False)
         self.refresh_lock = asyncio.Lock()
-        self.apple_tokens: dict[TokenAudience, CachedToken] = {}
+        self.apple_server_token: SignedToken | None = None
 
     def developer_token(self, browser: bool = False) -> str:
-        """Return a cached or newly signed Apple Music developer token.
+        """Return an Apple Music developer token for the browser or for server calls.
 
-        The browser token is limited to the app's origin and lasts APPLE_BROWSER_TOKEN_LIFETIME.
-        The server token has no origin limit, lasts APPLE_SERVER_TOKEN_LIFETIME and never
-        reaches the browser.
+        The browser token is limited to the app's origin, lasts APPLE_BROWSER_TOKEN_LIFETIME
+        and is signed for every request, so each page that configures MusicKit gets all of it.
+        The server token has no origin limit, lasts APPLE_SERVER_TOKEN_LIFETIME, never reaches
+        the browser and is reused until APPLE_SERVER_TOKEN_MIN_REMAINING seconds are left.
         """
         if not self.settings.capabilities()["appleMusic"]:
             raise Problem(
@@ -123,21 +126,27 @@ class Providers:
                 "Configure Apple Music developer credentials and server encryption key.",
                 503,
             )
-        audience: TokenAudience = "browser" if browser else "server"
-        cached = self.apple_tokens.get(audience)
-        if cached and cached["expires"] - 300 > time.time():
+        if browser:
+            # MusicKit's token is limited to this app. Server calls send no Origin header,
+            # so they use an unrestricted token that never reaches the browser.
+            signed = self.sign_apple_token(APPLE_BROWSER_TOKEN_LIFETIME, self.settings.origin)
+            return signed["token"]
+        cached = self.apple_server_token
+        if cached and cached["expires"] - APPLE_SERVER_TOKEN_MIN_REMAINING > time.time():
             return cached["token"]
+        self.apple_server_token = self.sign_apple_token(APPLE_SERVER_TOKEN_LIFETIME)
+        return self.apple_server_token["token"]
+
+    def sign_apple_token(self, lifetime: int, origin: str | None = None) -> SignedToken:
+        """Sign a developer token that lasts lifetime seconds, limited to origin if one is given."""
         now = int(time.time())
-        lifetime = APPLE_BROWSER_TOKEN_LIFETIME if browser else APPLE_SERVER_TOKEN_LIFETIME
         claims: dict[str, Any] = {
             "iss": self.settings.apple_team,
             "iat": now,
             "exp": now + lifetime,
         }
-        if browser:
-            # MusicKit's token is limited to this app. Server calls send no Origin header,
-            # so they use an unrestricted token that never reaches the browser.
-            claims["origin"] = [self.settings.origin]
+        if origin:
+            claims["origin"] = [origin]
         try:
             token = jwt.encode(
                 claims,
@@ -149,8 +158,7 @@ class Providers:
             raise Problem(
                 "setup_required", "Apple Music signing key could not be loaded.", 503
             ) from error
-        self.apple_tokens[audience] = {"token": token, "expires": now + lifetime}
-        return token
+        return {"token": token, "expires": now + lifetime}
 
     async def send(self, method: str, url: str, **kwargs: Any) -> ProviderJSON:
         """Make an HTTP request and return its JSON body, turning failures into Problems."""

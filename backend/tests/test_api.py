@@ -1119,7 +1119,7 @@ def claims(token):
     return jwt.decode(token, options={"verify_signature": False})
 
 
-def test_apple_tokens_limit_the_browser_origin_and_are_reused(tmp_path):
+def test_apple_tokens_limit_the_browser_origin_and_reuse_the_server_token(tmp_path):
     settings, key_path = apple_settings(tmp_path)
     with TestClient(create_app(settings)) as client:
         client.get("/api/session")
@@ -1133,7 +1133,37 @@ def test_apple_tokens_limit_the_browser_origin_and_are_reused(tmp_path):
         assert claims(server)["exp"] - claims(server)["iat"] == 3600
         key_path.unlink()
         assert providers.developer_token() == server
-        assert providers.developer_token(browser=True) == browser
+
+
+@pytest.fixture
+def apple_clock(tmp_path, monkeypatch):
+    """Apple-configured providers, with time.time frozen until the test moves the clock."""
+    settings, _ = apple_settings(tmp_path)
+    clock = SimpleNamespace(now=1_000_000.0)
+    with TestClient(create_app(settings)) as client:
+        monkeypatch.setattr(time, "time", lambda: clock.now)
+        yield client.app.state.providers, clock
+
+
+def test_every_browser_token_request_gets_the_full_lifetime(apple_clock):
+    # MusicKit keeps its token for the life of the page, so a page opened late must not get
+    # a token that is about to expire.
+    providers, clock = apple_clock
+    providers.developer_token(browser=True)
+    clock.now += 29 * 86400
+    token = providers.developer_token(browser=True)
+    assert claims(token)["exp"] - clock.now == 30 * 86400
+
+
+def test_server_token_is_reused_until_five_minutes_before_it_expires(apple_clock):
+    providers, clock = apple_clock
+    first = providers.developer_token()
+    clock.now += 3600 - 301
+    assert providers.developer_token() == first
+    clock.now += 2
+    second = providers.developer_token()
+    assert second != first
+    assert claims(second)["exp"] - clock.now == 3600
 
 
 def test_apple_connection_creates_a_session_with_the_server_token(tmp_path):
