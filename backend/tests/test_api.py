@@ -12,9 +12,11 @@ import pytest
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from fastapi import Request
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from google import genai
+from google.genai import errors
 from PIL import Image
 
 from app.core import Problem, RateLimiter, Settings, Store
@@ -1241,11 +1243,15 @@ def recognition(tmp_path, monkeypatch):
         spotify_id="test",
         **VERIFIED_VERTEX,
     )
-    model = SimpleNamespace(reply="", calls=[], clients=[], closed=False, closed_async=False)
+    model = SimpleNamespace(
+        reply="", failures=[], calls=[], clients=[], closed=False, closed_async=False
+    )
 
     class FakeModels:
         async def generate_content(self, **request):
             model.calls.append(request)
+            if model.failures:
+                raise model.failures.pop(0)
             return SimpleNamespace(text=model.reply)
 
     class FakeClient:
@@ -1325,6 +1331,104 @@ def test_recognition_without_a_photo_is_an_invalid_request(recognition):
     assert response.status_code == 422
     assert response.json()["code"] == "invalid_request"
     assert model.calls == []
+
+
+def vertex_error(code, status):
+    body = {"error": {"code": code, "message": "Vertex test error.", "status": status}}
+    return errors.ClientError(code, body) if code < 500 else errors.ServerError(code, body)
+
+
+def busy():
+    # What Standard PayGo returns when Gemini's shared capacity is contended.
+    return vertex_error(429, "RESOURCE_EXHAUSTED")
+
+
+@pytest.fixture
+def no_retry_wait(monkeypatch):
+    monkeypatch.setattr("app.main.RECOGNITION_RETRY_DELAYS", (0, 0, 0))
+
+
+def test_busy_model_is_retried_until_it_answers(recognition, no_retry_wait):
+    client, model = recognition
+    model.failures = [busy(), busy()]
+    model.reply = '{"recognized": false, "artist": "", "title": ""}'
+    response = recognize(client)
+    assert response.status_code == 200
+    assert response.json()["outcome"] == "unrecognized"
+    assert len(model.calls) == 3
+
+
+def test_model_that_stays_busy_is_a_retryable_busy_error(recognition, no_retry_wait, caplog):
+    client, model = recognition
+    model.failures = [busy() for _ in range(4)]
+    response = recognize(client)
+    assert response.status_code == 503
+    assert response.json()["code"] == "recognition_busy"
+    assert response.json()["retryable"] is True
+    assert len(model.calls) == 4
+    assert "429" in caplog.text
+    assert "RESOURCE_EXHAUSTED" in caplog.text
+
+
+def test_other_model_errors_fail_at_once_and_log_their_status(recognition, no_retry_wait, caplog):
+    client, model = recognition
+    model.failures = [vertex_error(403, "PERMISSION_DENIED")]
+    response = recognize(client)
+    assert response.status_code == 502
+    assert response.json()["code"] == "recognition_unavailable"
+    assert len(model.calls) == 1
+    assert "403" in caplog.text
+    assert "PERMISSION_DENIED" in caplog.text
+
+
+def test_removing_a_photo_while_the_model_is_busy_stops_the_retries(
+    recognition, no_retry_wait, monkeypatch
+):
+    client, model = recognition
+    model.failures = [busy() for _ in range(4)]
+    checks = []
+
+    async def is_disconnected(self):
+        # Connected for the check before the first call, gone by the next one.
+        checks.append(True)
+        return len(checks) > 1
+
+    monkeypatch.setattr(Request, "is_disconnected", is_disconnected)
+    response = recognize(client)
+    assert response.status_code == 499
+    assert response.json()["code"] == "cancelled"
+    assert len(model.calls) == 1
+
+
+def test_overloaded_model_is_retried_like_a_busy_one(recognition, no_retry_wait):
+    client, model = recognition
+    model.failures = [vertex_error(503, "UNAVAILABLE")]
+    model.reply = '{"recognized": false, "artist": "", "title": ""}'
+    response = recognize(client)
+    assert response.status_code == 200
+    assert len(model.calls) == 2
+
+
+def test_retry_that_could_outlast_the_time_limit_is_not_started(
+    recognition, no_retry_wait, monkeypatch
+):
+    client, model = recognition
+    model.failures = [busy() for _ in range(4)]
+    # Shorter than one call's timeout, so no retry could end in time.
+    monkeypatch.setattr("app.main.RECOGNITION_TIME_LIMIT_SECONDS", 30)
+    response = recognize(client)
+    assert response.status_code == 503
+    assert response.json()["code"] == "recognition_busy"
+    assert len(model.calls) == 1
+
+
+def test_timed_out_model_call_is_not_retried(recognition, no_retry_wait):
+    client, model = recognition
+    model.failures = [httpx.ReadTimeout("The Gemini call timed out.")]
+    response = recognize(client)
+    assert response.status_code == 502
+    assert response.json()["code"] == "recognition_unavailable"
+    assert len(model.calls) == 1
 
 
 @pytest.mark.parametrize(
