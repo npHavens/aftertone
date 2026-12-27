@@ -29,6 +29,9 @@ VALIDATION_CONCURRENCY = 8
 APPLE_SERVER_TOKEN_LIFETIME = 3600
 # Server calls use the token at once, so it's reused until five minutes before it expires.
 APPLE_SERVER_TOKEN_MIN_REMAINING = 300
+# Seconds a track Spotify confirmed playable in an album lookup skips the publish check. A longer
+# lifetime would let more tracks that have since become unavailable get past preflight.
+VERIFIED_TRACK_LIFETIME = 3600
 # MusicKit can't swap a configured token, so each page gets a newly signed origin-limited
 # browser token that lasts 30 days; a page left open longer needs a reload. Apple allows
 # developer tokens up to six months.
@@ -112,7 +115,7 @@ class Providers:
         self.http = httpx.AsyncClient(timeout=30, follow_redirects=False)
         self.refresh_lock = asyncio.Lock()
         self.apple_server_token: SignedToken | None = None
-        self.verified = VerifiedTracks()
+        self.verified = VerifiedTracks(VERIFIED_TRACK_LIFETIME)
 
     def developer_token(self, browser: bool = False) -> str:
         """Return an Apple Music developer token for the browser or for server calls.
@@ -367,13 +370,18 @@ class Providers:
             item = result["data"][0]
             page = item["relationships"]["tracks"]
         album = self.album_shape(item, service)
+        # Spotify tracks it said are playable in the user's market, as preflight would. A page
+        # without is_playable, such as one whose next URL dropped the market, verifies nothing.
+        # Apple Music tracks are never recorded: its preflight has no rate-limit problem to avoid.
+        verified: list[str] = []
         for _ in range(100):
             for track in page.get("items" if service == "spotify" else "data", []):
                 if self.playable_track(track, service):
                     album["tracks"].append(self.track_shape(track, service))
+                    if service == "spotify" and track.get("is_playable") is True:
+                        verified.append(track["id"])
             if not page.get("next"):
-                # These tracks passed the same playability check preflight makes.
-                self.verified.remember(session["id"], (track["id"] for track in album["tracks"]))
+                self.verified.remember(session["id"], verified)
                 return album
             page = await self.request(session, "GET", page["next"])
         raise Problem("provider_error", "Album track pagination exceeded the safety limit.", 502)
@@ -445,12 +453,15 @@ class Providers:
     async def publish(self, session: Session, op: Operation, payload: PublishPayload) -> Operation:
         """Check the tracks, create the playlist and add them, saving progress after each write.
 
+        Spotify tracks this session's album lookups verified in the last VERIFIED_TRACK_LIFETIME
+        seconds aren't checked again.
+
         A failed track check, or a definite rejection before the playlist exists, marks the
         operation failed so the user can publish again. Any other failure marks it
         needs_attention, and its writes are never replayed.
         """
-        # Tracks from this session's recent album lookups were checked then. Checking only the
-        # rest keeps a playlist of a few hundred tracks within Spotify's rate limit.
+        # Spotify tracks from this session's recent album lookups were checked then. Checking
+        # only the rest keeps a playlist of a few hundred tracks within Spotify's rate limit.
         unchecked = self.verified.unchecked(session["id"], payload["trackIds"])
         # Preflight is read-only, so any failure here is definitive and unlocks the draft.
         try:

@@ -355,25 +355,28 @@ class VerifiedTracks:
     is checked again, and one session's record never counts for another.
     """
 
-    def __init__(self, lifetime: float = 3600) -> None:
+    def __init__(self, lifetime: float) -> None:
         """Remember each track for this many seconds after its lookup."""
         self.lifetime = lifetime
         # Session ID -> track ID -> when that entry expires, on the time.monotonic clock.
         self.expiries: dict[str, dict[str, float]] = {}
+        self.pruned_at = float("-inf")
 
     def remember(self, session_id: str, track_ids: Iterable[str], now: float | None = None) -> None:
         """Record that the server just found these tracks playable for this session.
 
-        Also drops every expired entry, and sessions left with none, so the tracks of abandoned
-        sessions don't accumulate.
+        Once per lifetime it also drops expired entries, and sessions left with none, so the
+        tracks of abandoned sessions don't accumulate and the record isn't rebuilt on every lookup.
         """
         now = time.monotonic() if now is None else now
-        unexpired: dict[str, dict[str, float]] = {}
-        for session, entries in self.expiries.items():
-            kept = {track: expires for track, expires in entries.items() if expires > now}
-            if kept:
-                unexpired[session] = kept
-        self.expiries = unexpired
+        if now - self.pruned_at >= self.lifetime:
+            unexpired: dict[str, dict[str, float]] = {}
+            for session, entries in self.expiries.items():
+                kept = {track: expires for track, expires in entries.items() if expires > now}
+                if kept:
+                    unexpired[session] = kept
+            self.expiries = unexpired
+            self.pruned_at = now
         looked_up = dict.fromkeys(track_ids, now + self.lifetime)
         if looked_up:
             self.expiries.setdefault(session_id, {}).update(looked_up)
@@ -384,5 +387,5 @@ class VerifiedTracks:
         """Return, in their order, the track IDs this session has no unexpired entry for."""
         now = time.monotonic() if now is None else now
         entries = self.expiries.get(session_id, {})
-        fresh = {track for track, expires in entries.items() if expires > now}
-        return [track for track in track_ids if track not in fresh]
+        # A track with no entry counts as expired.
+        return [track for track in track_ids if entries.get(track, now) <= now]

@@ -809,12 +809,14 @@ def looked_up_album(track_ids):
     }
 
 
-def checking_upstream(album_tracks, checked):
-    """Serve one album lookup and Spotify writes, and record each preflight track check."""
+def checking_upstream(album, checked):
+    """Serve one Spotify album and Spotify writes, and record each preflight track check."""
 
     def upstream(request):
+        if request.url.path == "/v1/search":
+            return httpx.Response(200, json={"albums": {"items": [album]}})
         if request.url.path == "/v1/albums/album1":
-            return httpx.Response(200, json=looked_up_album(album_tracks))
+            return httpx.Response(200, json=album)
         if request.method == "GET":
             track_id = request.url.path.rsplit("/", 1)[-1]
             checked.append(track_id)
@@ -838,7 +840,7 @@ def test_tracks_from_this_sessions_album_lookups_skip_the_publish_check(setup):
     tracks = [f"track{i}" for i in range(260)]
     checked = []
     app.state.providers.http = httpx.AsyncClient(
-        transport=httpx.MockTransport(checking_upstream(tracks, checked))
+        transport=httpx.MockTransport(checking_upstream(looked_up_album(tracks), checked))
     )
     assert client.get("/api/albums/album1").status_code == 200
     operation = publish_tracks(client, tracks)
@@ -847,12 +849,86 @@ def test_tracks_from_this_sessions_album_lookups_skip_the_publish_check(setup):
     assert checked == []
 
 
+def test_recognized_albums_skip_the_publish_check(recognition):
+    client, model = recognition
+    model.reply = IDENTIFIED
+    tracks = [f"track{i}" for i in range(30)]
+    checked = []
+    client.app.state.providers.http = httpx.AsyncClient(
+        transport=httpx.MockTransport(checking_upstream(looked_up_album(tracks), checked))
+    )
+    selected = recognize(client).json()["selected"]
+    track_ids = [track["id"] for track in selected["tracks"]]
+    assert track_ids == tracks
+    assert publish_tracks(client, track_ids)["status"] == "completed"
+    assert checked == []
+
+
+def test_tracks_spotify_did_not_mark_playable_are_still_checked(setup):
+    app, client = setup
+    connect(app, client)
+    album = looked_up_album(["playable"])
+    # Without a market, Spotify leaves out is_playable, so the album offers the track unverified.
+    unverified = {"id": "unverified", "name": "Unverified", "artists": []}
+    blocked = {"id": "blocked", "name": "Blocked", "artists": [], "is_playable": False}
+    album["tracks"]["items"] += [unverified, blocked]
+    checked = []
+    app.state.providers.http = httpx.AsyncClient(
+        transport=httpx.MockTransport(checking_upstream(album, checked))
+    )
+    served = client.get("/api/albums/album1").json()["tracks"]
+    assert [track["id"] for track in served] == ["playable", "unverified"]
+    assert publish_tracks(client, ["playable", "unverified", "blocked"])["status"] == "completed"
+    assert sorted(checked) == ["blocked", "unverified"]
+
+
+def test_apple_music_album_lookups_do_not_skip_the_check(setup):
+    app, client = setup
+    raw, _ = app.state.store.create(
+        {"service": "apple-music", "user_token": "u", "storefront": "us"}
+    )
+    client.cookies.set(COOKIE, raw)
+    app.state.providers.developer_token = lambda: "developer"
+    checked = []
+
+    def song(track_id):
+        return {
+            "id": track_id,
+            "type": "songs",
+            "attributes": {"name": track_id, "playParams": {"id": track_id}},
+        }
+
+    def upstream(request):
+        path = request.url.path
+        if path == "/v1/catalog/us/albums/album1":
+            album = {
+                "id": "album1",
+                "attributes": {"name": "Big album"},
+                "relationships": {"tracks": {"data": [song("track1"), song("track2")]}},
+            }
+            return httpx.Response(200, json={"data": [album]})
+        if path.startswith("/v1/catalog/us/songs/"):
+            track_id = path.rsplit("/", 1)[-1]
+            checked.append(track_id)
+            return httpx.Response(200, json={"data": [song(track_id)]})
+        if path == "/v1/me/library/playlists":
+            return httpx.Response(201, json={"data": [{"id": "p1", "attributes": {}}]})
+        return httpx.Response(204)
+
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    assert client.get("/api/albums/album1").status_code == 200
+    assert publish_tracks(client, ["track1", "track2"])["status"] == "completed"
+    assert sorted(checked) == ["track1", "track2"]
+
+
 def test_only_tracks_without_a_recent_lookup_are_checked(setup):
     app, client = setup
     connect(app, client)
     checked = []
     app.state.providers.http = httpx.AsyncClient(
-        transport=httpx.MockTransport(checking_upstream(["track1", "track2"], checked))
+        transport=httpx.MockTransport(
+            checking_upstream(looked_up_album(["track1", "track2"]), checked)
+        )
     )
     client.get("/api/albums/album1")
     operation = publish_tracks(client, ["searched1", "track1", "searched2", "track2"])
@@ -866,7 +942,9 @@ def test_an_expired_lookup_is_checked_again(setup):
     app.state.providers.verified.lifetime = 0
     checked = []
     app.state.providers.http = httpx.AsyncClient(
-        transport=httpx.MockTransport(checking_upstream(["track1", "track2"], checked))
+        transport=httpx.MockTransport(
+            checking_upstream(looked_up_album(["track1", "track2"]), checked)
+        )
     )
     client.get("/api/albums/album1")
     assert publish_tracks(client, ["track1", "track2"])["status"] == "completed"
@@ -878,7 +956,9 @@ def test_another_sessions_lookup_does_not_skip_the_check(setup):
     connect(app, client)
     checked = []
     app.state.providers.http = httpx.AsyncClient(
-        transport=httpx.MockTransport(checking_upstream(["track1", "track2"], checked))
+        transport=httpx.MockTransport(
+            checking_upstream(looked_up_album(["track1", "track2"]), checked)
+        )
     )
     client.get("/api/albums/album1")
     connect(app, client)
@@ -1146,6 +1226,8 @@ def test_remembering_drops_expired_entries_and_sessions_left_empty():
     verified = VerifiedTracks(lifetime=60)
     verified.remember("abandoned", ["t1"], now=0)
     verified.remember("active", ["t2"], now=30)
+    # The record is pruned at most once per lifetime, not on every lookup.
+    assert set(verified.expiries) == {"abandoned", "active"}
     verified.remember("active", ["t3"], now=70)
     assert verified.expiries == {"active": {"t2": 90, "t3": 130}}
 
