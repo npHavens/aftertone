@@ -8,7 +8,7 @@ import os
 import secrets
 import sqlite3
 import time
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NotRequired, Self, TypedDict
@@ -345,3 +345,47 @@ class RateLimiter:
                 "rate_limited", "Too many requests. Wait a minute and try again.", 429, True
             )
         self.hits[key] = recent + [now]
+
+
+class VerifiedTracks:
+    """Track IDs each session recently got from the server's own playable-track lookups.
+
+    Publishing doesn't check these again, so a playlist built from confirmed albums doesn't spend
+    Spotify's rate limit re-checking every track. Kept in memory, so after a restart every track
+    is checked again, and one session's record never counts for another.
+    """
+
+    def __init__(self, lifetime: float) -> None:
+        """Remember each track for this many seconds after its lookup."""
+        self.lifetime = lifetime
+        # Session ID -> track ID -> when that entry expires, on the time.monotonic clock.
+        self.expiries: dict[str, dict[str, float]] = {}
+        self.pruned_at = float("-inf")
+
+    def remember(self, session_id: str, track_ids: Iterable[str], now: float | None = None) -> None:
+        """Record that the server just found these tracks playable for this session.
+
+        Once per lifetime it also drops expired entries, and sessions left with none, so the
+        tracks of abandoned sessions don't accumulate and the record isn't rebuilt on every lookup.
+        """
+        now = time.monotonic() if now is None else now
+        if now - self.pruned_at >= self.lifetime:
+            unexpired: dict[str, dict[str, float]] = {}
+            for session, entries in self.expiries.items():
+                kept = {track: expires for track, expires in entries.items() if expires > now}
+                if kept:
+                    unexpired[session] = kept
+            self.expiries = unexpired
+            self.pruned_at = now
+        looked_up = dict.fromkeys(track_ids, now + self.lifetime)
+        if looked_up:
+            self.expiries.setdefault(session_id, {}).update(looked_up)
+
+    def unchecked(
+        self, session_id: str, track_ids: list[str], now: float | None = None
+    ) -> list[str]:
+        """Return, in their order, the track IDs this session has no unexpired entry for."""
+        now = time.monotonic() if now is None else now
+        entries = self.expiries.get(session_id, {})
+        # A track with no entry counts as expired.
+        return [track for track in track_ids if entries.get(track, now) <= now]
