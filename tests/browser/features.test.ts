@@ -35,6 +35,27 @@ function album(service = 'spotify') {
   };
 }
 
+function song(id: string, title: string, artist = 'Test artist') {
+  return { id, title, artist, durationMs: 200000, url: null };
+}
+
+// Two songs the catalog found around one it didn't, as /api/describe returns them.
+function describedSongs() {
+  return {
+    songs: [
+      {
+        proposal: { artist: 'Test artist', title: 'Morning song' },
+        track: song('song1', 'Morning song'),
+      },
+      { proposal: { artist: 'Lost artist', title: 'Missing song' }, track: null },
+      {
+        proposal: { artist: 'Test artist', title: 'Evening song' },
+        track: song('song2', 'Evening song'),
+      },
+    ],
+  };
+}
+
 // Stands in for Apple's MusicKit script, so tests never load it from Apple's CDN.
 const musicKitStub = `
 window.MusicKit = {
@@ -103,6 +124,10 @@ async function fixturePage(
       await route.fulfill({ json: { albums: [album(service)] } });
     } else if (path === '/api/albums/album1') {
       await route.fulfill({ json: album(service) });
+    } else if (path === '/api/describe') {
+      await route.fulfill({ json: describedSongs() });
+    } else if (path === '/api/tracks/search') {
+      await route.fulfill({ json: { tracks: [song('found1', 'Found song', 'Lost artist')] } });
     } else {
       await route.fulfill({
         status: 500,
@@ -125,6 +150,16 @@ async function fixturePage(
 async function confirmPhoto(page: Page) {
   await page.locator('input[type=file]').setInputFiles(photo);
   await page.getByRole('button', { name: 'Confirm album', exact: true }).click();
+}
+
+async function describe(page: Page, description = 'Songs for a rainy Sunday morning') {
+  await page.getByRole('tab', { name: 'Describe' }).click();
+  await page.getByLabel('Describe your playlist').fill(description);
+  await page.getByRole('button', { name: 'Suggest songs' }).click();
+}
+
+function completedPublish(addedCount: number) {
+  return { id: 'op1', status: 'completed', addedCount, playlistUrl: null };
 }
 
 test('failed recognition retries the same photo and displays reviewable tracks', async () => {
@@ -1220,6 +1255,170 @@ test('removing a photo while it is being shrunk lets the next photo start', asyn
 
     assert.equal(await page.locator('.album-review').count(), 2);
     assert.equal(recognitions, 2);
+  } finally {
+    await context.close();
+  }
+});
+
+for (const service of ['spotify', 'apple-music']) {
+  test(`${service}: described songs publish only once every song is found or removed`, async () => {
+    const descriptions: unknown[] = [];
+    const publishes: string[][] = [];
+
+    const { page, context } = await fixturePage(async (route, path) => {
+      if (path === '/api/describe') {
+        descriptions.push(route.request().postDataJSON());
+        assert.equal(route.request().headers()['x-csrf-token'], 'test-csrf');
+
+        return false;
+      }
+
+      if (path !== '/api/playlists') return false;
+      publishes.push(route.request().postDataJSON().trackIds);
+      await route.fulfill({ json: completedPublish(1) });
+
+      return true;
+    }, service);
+
+    try {
+      await describe(page);
+      const label = service === 'spotify' ? 'Spotify' : 'Apple Music';
+      await page.getByText(`Not found on ${label}`).waitFor();
+      assert.deepEqual(descriptions, [{ description: 'Songs for a rainy Sunday morning' }]);
+      const publish = page.getByRole('button', { name: 'Make my playlist' });
+      await page.getByText('Search for or remove the song we couldn’t find.').waitFor();
+      assert.equal(await publish.isDisabled(), true);
+      await page.getByRole('button', { name: 'Remove Missing song' }).click();
+      await page.getByRole('button', { name: 'Remove Evening song' }).click();
+      await publish.click();
+      await page.getByRole('heading', { name: 'Back in rotation.' }).waitFor();
+      assert.deepEqual(publishes, [['song1']]);
+    } finally {
+      await context.close();
+    }
+  });
+}
+
+test('a song that was not found can be chosen from a search, in its place', async () => {
+  const searches: (string | null)[] = [];
+  const publishes: string[][] = [];
+
+  const { page, context } = await fixturePage(async (route, path) => {
+    if (path === '/api/tracks/search') {
+      searches.push(new URL(route.request().url()).searchParams.get('q'));
+
+      return false;
+    }
+
+    if (path !== '/api/playlists') return false;
+    publishes.push(route.request().postDataJSON().trackIds);
+    await route.fulfill({ json: completedPublish(3) });
+
+    return true;
+  });
+
+  try {
+    await describe(page);
+    await page.getByRole('button', { name: 'Search for Missing song' }).click();
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    await page.getByRole('button', { name: 'Choose Found song by Lost artist' }).click();
+    await page.getByText('Not found on Spotify').waitFor({ state: 'detached' });
+
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute('aria-label')),
+      'Find another match for Missing song',
+    );
+
+    await page.getByRole('button', { name: 'Make my playlist' }).click();
+    await page.getByRole('heading', { name: 'Back in rotation.' }).waitFor();
+    assert.deepEqual(searches, ['Lost artist Missing song']);
+    assert.deepEqual(publishes, [['song1', 'found1', 'song2']]);
+  } finally {
+    await context.close();
+  }
+});
+
+test('a busy model keeps the description so it can be tried again', async () => {
+  let describes = 0;
+
+  const { page, context } = await fixturePage(async (route, path) => {
+    if (path !== '/api/describe') return false;
+    describes += 1;
+    if (describes > 1) return false;
+
+    await route.fulfill({
+      status: 503,
+      json: {
+        code: 'description_busy',
+        message: 'Gemini is busy right now. Try again in a moment.',
+        retryable: true,
+      },
+    });
+
+    return true;
+  });
+
+  try {
+    await describe(page);
+    await page.getByRole('alert').filter({ hasText: 'Gemini is busy right now.' }).waitFor();
+    assert.equal(await page.locator('.song-review').count(), 0);
+    await page.getByRole('button', { name: 'Suggest songs' }).click();
+    await page.getByText('Not found on Spotify').waitFor();
+    assert.equal(describes, 2);
+    assert.equal(await page.getByRole('alert').filter({ hasText: 'Gemini is busy' }).count(), 0);
+  } finally {
+    await context.close();
+  }
+});
+
+test('a cancelled description never shows its songs late', async () => {
+  const held: Route[] = [];
+
+  const { page, context } = await fixturePage(async (route, path) => {
+    if (path !== '/api/describe') return false;
+    held.push(route);
+
+    return true;
+  });
+
+  try {
+    await describe(page);
+    await until(() => held.length === 1);
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await release(held, describedSongs());
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+    assert.equal(await page.locator('.song-review').count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Suggest songs' }).isEnabled(), true);
+  } finally {
+    await context.close();
+  }
+});
+
+test('the playlist comes from the selected tab, and arrow keys switch tabs', async () => {
+  const publishes: string[][] = [];
+
+  const { page, context } = await fixturePage(async (route, path) => {
+    if (path !== '/api/playlists') return false;
+    publishes.push(route.request().postDataJSON().trackIds);
+    await route.fulfill({ json: completedPublish(2) });
+
+    return true;
+  });
+
+  try {
+    await confirmPhoto(page);
+    await page.getByRole('tab', { name: 'Photos' }).focus();
+    await page.keyboard.press('ArrowRight');
+    const describeTab = page.getByRole('tab', { name: 'Describe' });
+    assert.equal(await describeTab.getAttribute('aria-selected'), 'true');
+    assert.equal(await describeTab.evaluate((tab) => tab === document.activeElement), true);
+    // The confirmed album stays under Photos but isn't part of a described playlist.
+    await page.getByLabel('Describe your playlist').fill('Songs for a rainy Sunday morning');
+    await page.getByRole('button', { name: 'Suggest songs' }).click();
+    await page.getByRole('button', { name: 'Remove Missing song' }).click();
+    await page.getByRole('button', { name: 'Make my playlist' }).click();
+    await page.getByRole('heading', { name: 'Back in rotation.' }).waitFor();
+    assert.deepEqual(publishes, [['song1', 'song2']]);
   } finally {
     await context.close();
   }

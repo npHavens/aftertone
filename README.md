@@ -60,7 +60,7 @@ ESLint is pinned to 9.39.5 because the installed React/JSX accessibility plugins
 
 ## Implementation status
 
-The local first slice includes the API gateway, encrypted SQLite sessions, provider adapters, recognition input validation, catalog correction and conservative idempotent publishing. The frontend uses real API calls and handles missing configuration. Local publishing runs in one backend process; uncertain writes are not automatically replayed. Live Spotify/Apple authorization, Vertex calls and real playlist creation still require configured credentials and account acceptance testing. There is no deployed service or distributed job worker.
+The local first slice includes the API gateway, encrypted SQLite sessions, provider adapters, recognition input validation, catalog correction and conservative idempotent publishing. A playlist can also come from a description: Gemini suggests songs, the music service resolves them, and the user reviews the list before the same publish flow. The frontend uses real API calls and handles missing configuration. Local publishing runs in one backend process; uncertain writes are not automatically replayed. Live Spotify/Apple authorization, Vertex calls and real playlist creation still require configured credentials and account acceptance testing. There is no deployed service or distributed job worker.
 
 See [local progress and account setup blockers](docs/local-progress.md) for the latest features and remaining live acceptance work. Browser tests use intercepted API fixtures; run `npx playwright install chromium` if Chromium is not installed.
 

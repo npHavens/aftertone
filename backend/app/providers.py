@@ -23,6 +23,7 @@ from .core import (
     Store,
     VerifiedTracks,
 )
+from .matching import track_matches
 
 # Spotify Development Mode has no batch track lookup, so preflight checks a few tracks at a time.
 VALIDATION_CONCURRENCY = 8
@@ -347,6 +348,43 @@ class Providers:
             )
             items = result.get("results", {}).get("albums", {}).get("data", [])
         return [self.album_shape(item, service) for item in items]
+
+    async def search_tracks(self, session: Session, q: str, limit: int = 10) -> list[ProviderTrack]:
+        """Search the session's catalog and return the songs among the first limit results.
+
+        Only songs preflight would accept are returned, so a chosen song can always be published.
+        """
+        service = session["data"]["service"]
+        if service == "spotify":
+            # The user's market adds is_playable, matching what preflight checks.
+            result = await self.request(
+                session,
+                "GET",
+                "/search",
+                params={"q": q, "type": "track", "limit": limit, "market": "from_token"},
+            )
+            items = result.get("tracks", {}).get("items", [])
+        else:
+            result = await self.request(
+                session,
+                "GET",
+                "/v1/catalog/" + session["data"]["storefront"] + "/search",
+                params={"term": q, "types": "songs", "limit": limit},
+            )
+            items = result.get("results", {}).get("songs", {}).get("data", [])
+        return [
+            self.track_shape(item, service) for item in items if self.playable_track(item, service)
+        ]
+
+    async def find_track(self, session: Session, artist: str, title: str) -> ProviderTrack | None:
+        """Return the first catalog song that is this artist's song with this title, if any.
+
+        A search result that is a different song is never returned in its place.
+        """
+        for track in await self.search_tracks(session, artist + " " + title, limit=5):
+            if track_matches(artist, title, track["artist"], track["title"]):
+                return track
+        return None
 
     async def album(self, session: Session, album_id: str) -> ProviderAlbum:
         """Return an album with its playable tracks, reading at most 100 pages of tracks."""

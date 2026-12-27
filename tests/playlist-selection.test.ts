@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { selectedTrackIds } from '../lib/playlist-selection.ts';
-import type { ScanItem } from '../types/index.ts';
+import { describedTrackIds, selectedTrackIds } from '../lib/playlist-selection.ts';
+import type { DraftSong, ScanItem } from '../types/index.ts';
 
 function scan(id: string, tracks: string[], excludedTrackIds: string[] = []): ScanItem {
   return {
@@ -58,4 +58,20 @@ test('existing scans without exclusions include their canonical tracks', () => {
   const item = scan('existing', ['a', 'b']);
   delete item.excludedTrackIds;
   assert.deepEqual(selectedTrackIds([item]), ['a', 'b']);
+});
+
+function song(id: string, trackId: string | null): DraftSong {
+  return {
+    id,
+    proposal: { artist: 'Test artist', title: id },
+    track: trackId
+      ? { id: trackId, title: id, artist: 'Test artist', durationMs: null, url: null }
+      : null,
+  };
+}
+
+test('described songs keep their order, skip songs not found and include a track only once', () => {
+  const songs = [song('one', 'b'), song('missing', null), song('two', 'a'), song('again', 'b')];
+  assert.deepEqual(describedTrackIds(songs), ['b', 'a']);
+  assert.deepEqual(describedTrackIds([]), []);
 });

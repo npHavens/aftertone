@@ -74,6 +74,18 @@ export interface RecognitionResult {
   evidence: string;
 }
 
+// Mirrors DescribedSong in backend/app/main.py; change both together. track is null when no
+// catalog track matched the proposal.
+export interface DescribedSong {
+  proposal: { artist: string; title: string };
+  track: ProviderTrack | null;
+}
+
+// A described song in the playlist being reviewed. The user can find a track or remove it.
+export interface DraftSong extends DescribedSong {
+  id: string;
+}
+
 export interface ScanItem {
   id: string;
   file: File;
