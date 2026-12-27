@@ -21,6 +21,7 @@ from .core import (
     SessionData,
     Settings,
     Store,
+    VerifiedTracks,
 )
 
 # Spotify Development Mode has no batch track lookup, so preflight checks a few tracks at a time.
@@ -111,6 +112,7 @@ class Providers:
         self.http = httpx.AsyncClient(timeout=30, follow_redirects=False)
         self.refresh_lock = asyncio.Lock()
         self.apple_server_token: SignedToken | None = None
+        self.verified = VerifiedTracks()
 
     def developer_token(self, browser: bool = False) -> str:
         """Return an Apple Music developer token for the browser or for server calls.
@@ -370,6 +372,8 @@ class Providers:
                 if self.playable_track(track, service):
                     album["tracks"].append(self.track_shape(track, service))
             if not page.get("next"):
+                # These tracks passed the same playability check preflight makes.
+                self.verified.remember(session["id"], (track["id"] for track in album["tracks"]))
                 return album
             page = await self.request(session, "GET", page["next"])
         raise Problem("provider_error", "Album track pagination exceeded the safety limit.", 502)
@@ -445,9 +449,12 @@ class Providers:
         operation failed so the user can publish again. Any other failure marks it
         needs_attention, and its writes are never replayed.
         """
+        # Tracks from this session's recent album lookups were checked then. Checking only the
+        # rest keeps a playlist of a few hundred tracks within Spotify's rate limit.
+        unchecked = self.verified.unchecked(session["id"], payload["trackIds"])
         # Preflight is read-only, so any failure here is definitive and unlocks the draft.
         try:
-            await self.validate_tracks(session, payload["trackIds"])
+            await self.validate_tracks(session, unchecked)
         except Problem as error:
             return self.fail_preflight(op, code=error.code, message=error.message)
         except asyncio.CancelledError:
