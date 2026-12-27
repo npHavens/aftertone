@@ -23,7 +23,10 @@ from .core import (
     Store,
     VerifiedTracks,
 )
+from .matching import track_matches
 
+# Seconds a music service request may take, unless the caller sets a shorter limit.
+PROVIDER_TIMEOUT_SECONDS = 30
 # Spotify Development Mode has no batch track lookup, so preflight checks a few tracks at a time.
 VALIDATION_CONCURRENCY = 8
 APPLE_SERVER_TOKEN_LIFETIME = 3600
@@ -112,7 +115,7 @@ class Providers:
         """Open the shared HTTP client; the app closes it when it stops."""
         self.settings = settings
         self.store = store
-        self.http = httpx.AsyncClient(timeout=30, follow_redirects=False)
+        self.http = httpx.AsyncClient(timeout=PROVIDER_TIMEOUT_SECONDS, follow_redirects=False)
         self.refresh_lock = asyncio.Lock()
         self.apple_server_token: SignedToken | None = None
         self.verified = VerifiedTracks(VERIFIED_TRACK_LIFETIME)
@@ -347,6 +350,58 @@ class Providers:
             )
             items = result.get("results", {}).get("albums", {}).get("data", [])
         return [self.album_shape(item, service) for item in items]
+
+    async def search_tracks(
+        self,
+        session: Session,
+        q: str,
+        limit: int = 10,
+        timeout: float = PROVIDER_TIMEOUT_SECONDS,
+    ) -> list[ProviderTrack]:
+        """Search the session's catalog and return the songs among the first limit results.
+
+        Only songs preflight would accept are returned, so a chosen song can always be published.
+        """
+        service = session["data"]["service"]
+        if service == "spotify":
+            # The user's market adds is_playable, matching what preflight checks.
+            result = await self.request(
+                session,
+                "GET",
+                "/search",
+                params={"q": q, "type": "track", "limit": limit, "market": "from_token"},
+                timeout=timeout,
+            )
+            items = result.get("tracks", {}).get("items", [])
+        else:
+            result = await self.request(
+                session,
+                "GET",
+                "/v1/catalog/" + session["data"]["storefront"] + "/search",
+                params={"term": q, "types": "songs", "limit": limit},
+                timeout=timeout,
+            )
+            items = result.get("results", {}).get("songs", {}).get("data", [])
+        playable = [item for item in items if self.playable_track(item, service)]
+        if service == "spotify":
+            # The same check album lookups record, so preflight can skip these tracks too.
+            verified = [item["id"] for item in playable if item.get("is_playable") is True]
+            self.verified.remember(session["id"], verified)
+        return [self.track_shape(item, service) for item in playable]
+
+    async def find_track(
+        self, session: Session, artist: str, title: str, timeout: float
+    ) -> ProviderTrack | None:
+        """Return the first catalog song that is this artist's song with this title, if any.
+
+        A search result that is a different song is never returned in its place. The search is
+        cut off after timeout seconds.
+        """
+        query = artist + " " + title
+        for track in await self.search_tracks(session, query, limit=5, timeout=timeout):
+            if track_matches(artist, title, track["artist"], track["title"]):
+                return track
+        return None
 
     async def album(self, session: Session, album_id: str) -> ProviderAlbum:
         """Return an album with its playable tracks, reading at most 100 pages of tracks."""

@@ -58,6 +58,44 @@ test('forwards multipart bytes, CSRF and session headers but not arbitrary heade
   assert.equal((await proxyLocalApi(request, ['recognize'], undefined, upstream)).status, 200);
 });
 
+test('forwards describe a playlist and song search, and only with their methods', async () => {
+  const forwarded: string[] = [];
+
+  const upstream = (async (url, init) => {
+    const headers = new Headers(init?.headers);
+    forwarded.push(`${init?.method} ${url}`);
+
+    if (init?.method === 'POST') {
+      assert.equal(headers.get('x-csrf-token'), 'csrf');
+      assert.equal(new TextDecoder().decode(init?.body as Uint8Array), '{"description":"rain"}');
+    }
+
+    return Response.json({ songs: [] });
+  }) as typeof fetch;
+
+  const describe = new Request('http://127.0.0.1:3000/api/describe', {
+    method: 'POST',
+    body: '{"description":"rain"}',
+    headers: { 'content-type': 'application/json', 'x-csrf-token': 'csrf' },
+  });
+
+  const search = new Request('http://127.0.0.1:3000/api/tracks/search?q=hey%20jude');
+  assert.equal((await proxyLocalApi(describe, ['describe'], undefined, upstream)).status, 200);
+
+  assert.equal(
+    (await proxyLocalApi(search, ['tracks', 'search'], undefined, upstream)).status,
+    200,
+  );
+
+  const wrongMethod = new Request('http://127.0.0.1:3000/api/describe');
+  assert.equal((await proxyLocalApi(wrongMethod, ['describe'], undefined, upstream)).status, 404);
+
+  assert.deepEqual(forwarded, [
+    'POST http://127.0.0.1:8000/api/describe',
+    'GET http://127.0.0.1:8000/api/tracks/search?q=hey%20jude',
+  ]);
+});
+
 test('reports backend downtime as a retryable setup state', async () => {
   const upstream = (async () => {
     throw new Error('connection refused');

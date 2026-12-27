@@ -4,11 +4,20 @@ import Link from 'next/link';
 import { Hero } from '@/components/layout/Hero';
 import { ConnectionReturnNotice } from '@/components/auth/ConnectionReturnNotice';
 import { ReviewAlbum } from '@/components/album/ReviewAlbum';
+import { DescribeForm } from '@/components/describe/DescribeForm';
+import { ReviewSong } from '@/components/describe/ReviewSong';
+import {
+  SourceTabs,
+  sourcePanelId,
+  sourceTabId,
+  type PlaylistSource,
+} from '@/components/playlist/SourceTabs';
 import { useEffect, useRef, useState } from 'react';
 import { useSession } from '@/hooks/useSession';
 import { useScanner } from '@/hooks/useScanner';
+import { useDescribedSongs } from '@/hooks/useDescribedSongs';
 import { api, ApiError, errorMessage } from '@/lib/api';
-import { selectedTrackIds } from '@/lib/playlist-selection';
+import { describedTrackIds, repeatedSongIds, selectedTrackIds } from '@/lib/playlist-selection';
 import { usePublishOperation } from '@/hooks/usePublishOperation';
 import { PublishResult } from '@/components/playlist/PublishResult';
 
@@ -25,14 +34,31 @@ declare global {
   }
 }
 
+function describedHelp(describing: boolean, songCount: number, toFix: number): string {
+  if (describing) return 'Picking songs for your description…';
+  if (!songCount) return 'Describe a mood, a moment or a story to get song suggestions.';
+  if (toFix === 1) return 'Search for or remove the marked song.';
+  if (toFix) return `Search for or remove the ${toFix} marked songs.`;
+
+  return 'Your songs, in this order. Ready when you are.';
+}
+
 export default function Home() {
   const { session, refresh, error: sessionError, loading } = useSession();
+
+  const sessionIdentity = session?.authenticated
+    ? JSON.stringify([session.service, session.sessionScope])
+    : null;
 
   const scanner = useScanner(
     session?.csrfToken,
     !!session?.authenticated && !!session.capabilities.recognition,
-    session?.authenticated ? JSON.stringify([session.service, session.sessionScope]) : null,
+    sessionIdentity,
   );
+
+  const describer = useDescribedSongs(session?.csrfToken, sessionIdentity);
+  const [source, setSource] = useState<PlaylistSource>('photos');
+  const fromDescription = source === 'describe';
 
   const [notice, setNotice] = useState('');
   const [connecting, setConnecting] = useState(false);
@@ -48,13 +74,26 @@ export default function Home() {
     .filter((item) => item.status === 'confirmed' && item.album)
     .map((item) => item.album!);
 
-  const trackIds = selectedTrackIds(scanner.items);
+  // The playlist comes from whichever tab is selected.
+  const trackIds = fromDescription
+    ? describedTrackIds(describer.songs)
+    : selectedTrackIds(scanner.items);
+
+  // Songs without a track, or whose track an earlier song has, can't go into the playlist.
+  const repeated = repeatedSongIds(describer.songs);
+  const toFix = describer.songs.filter((song) => !song.track).length + repeated.size;
 
   const frozenDraft = publisher.pending
     ? (JSON.parse(publisher.pending.body) as { name: string; trackIds: string[] })
     : null;
 
-  const unresolved = scanner.items.some((item) => item.status !== 'confirmed');
+  // Every song or album shown is in the playlist, so each must be resolved or removed first.
+  const unresolved = fromDescription
+    ? describer.describing || toFix > 0
+    : scanner.items.some((item) => item.status !== 'confirmed');
+
+  const hasDraft = fromDescription ? !!describer.songs.length : !!scanner.items.length;
+  const mixReady = fromDescription ? !!trackIds.length : !!albums.length;
   const service = session?.service === 'apple-music' ? 'Apple Music' : 'Spotify';
 
   useEffect(() => {
@@ -117,8 +156,10 @@ export default function Home() {
 
   async function disconnect() {
     if (
-      scanner.items.length &&
-      !window.confirm('Disconnect and clear the album selections? Your playlist name will be kept.')
+      (scanner.items.length || describer.songs.length) &&
+      !window.confirm(
+        'Disconnect and clear your albums and songs? Your playlist name will be kept.',
+      )
     )
       return;
 
@@ -136,6 +177,7 @@ export default function Home() {
     }
 
     scanner.reset();
+    describer.reset();
 
     // The server session is already gone, so refresh even if MusicKit's own sign-out fails.
     if (session?.service === 'apple-music') {
@@ -183,17 +225,19 @@ export default function Home() {
         <ConnectionReturnNotice connected={!!session?.authenticated} />
         <Hero />
         <nav className="steps" aria-label="Playlist creation steps">
-          {['Connect', 'Add photos', 'Review matches', 'Make a playlist'].map((label, index) => (
+          {[
+            'Connect',
+            fromDescription ? 'Describe a mix' : 'Add photos',
+            'Review matches',
+            'Make a playlist',
+          ].map((label, index) => (
             <span
-              key={label}
+              key={index}
               className={
                 (index === 0 && !session?.authenticated) ||
-                (index === 1 &&
-                  session?.authenticated &&
-                  !scanner.items.length &&
-                  !publisher.pending) ||
-                (index === 2 && !!scanner.items.length && unresolved) ||
-                (index === 3 && ((!!albums.length && !unresolved) || !!publisher.pending))
+                (index === 1 && session?.authenticated && !hasDraft && !publisher.pending) ||
+                (index === 2 && hasDraft && unresolved) ||
+                (index === 3 && ((mixReady && !unresolved) || !!publisher.pending))
                   ? 'step active'
                   : 'step'
               }
@@ -282,76 +326,133 @@ export default function Home() {
             <section className="panel photos-panel">
               <div className="section-heading">
                 <h2>
-                  <span className="section-number">02</span> Give your shelf a spin.
+                  <span className="section-number">02</span>{' '}
+                  {fromDescription ? 'Set the mood.' : 'Give your shelf a spin.'}
                 </h2>
-                {scanner.items.length > 0 && (
+                {hasDraft && (
                   <button
                     className="text-button"
                     disabled={locked}
-                    onClick={() => {
-                      scanner.reset();
-                    }}
+                    onClick={fromDescription ? describer.reset : scanner.reset}
                   >
-                    Clear photos
+                    {fromDescription ? 'Clear songs' : 'Clear photos'}
                   </button>
                 )}
               </div>
-              <p>One album cover per photo. We’ll find it; you get the final say.</p>
+              <SourceTabs source={source} locked={locked} onChange={setSource} />
               <div
-                className={`drop-zone ${dragging ? 'dragging' : ''} ${!session?.authenticated ? 'upload-disabled' : ''}`}
-                onDragOver={(event) => {
-                  event.preventDefault();
-                  if (session?.authenticated && !locked) setDragging(true);
-                }}
-                onDragLeave={() => setDragging(false)}
-                onDrop={(event) => {
-                  event.preventDefault();
-                  setDragging(false);
-                  add(Array.from(event.dataTransfer.files));
-                }}
+                className="source-panel"
+                role="tabpanel"
+                id={sourcePanelId('photos')}
+                aria-labelledby={sourceTabId('photos')}
+                hidden={fromDescription}
               >
-                <div className="upload-icon" aria-hidden="true">
-                  ▧<span>+</span>
-                </div>
-                <h3>Drop your album photos here.</h3>
-                <p>Or dig them out of your camera roll.</p>
-                <button
-                  className="button"
-                  disabled={!session?.authenticated || locked}
-                  onClick={() => picker.current?.click()}
-                >
-                  Choose photos <span aria-hidden="true">↗</span>
-                </button>
-                <input
-                  ref={picker}
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp"
-                  multiple
-                  hidden
-                  onChange={(event) => {
-                    add(Array.from(event.target.files || []));
-                    event.target.value = '';
+                <p>One album cover per photo. We’ll find it; you get the final say.</p>
+                <div
+                  className={`drop-zone ${dragging ? 'dragging' : ''} ${!session?.authenticated ? 'upload-disabled' : ''}`}
+                  onDragOver={(event) => {
+                    event.preventDefault();
+                    if (session?.authenticated && !locked) setDragging(true);
                   }}
-                />
-                <small>
-                  {session?.authenticated
-                    ? 'JPG, PNG or WebP · Up to 50 MB each · 20 photos'
-                    : 'Connect a music service to add photos.'}
-                </small>
+                  onDragLeave={() => setDragging(false)}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    setDragging(false);
+                    add(Array.from(event.dataTransfer.files));
+                  }}
+                >
+                  <div className="upload-icon" aria-hidden="true">
+                    ▧<span>+</span>
+                  </div>
+                  <h3>Drop your album photos here.</h3>
+                  <p>Or dig them out of your camera roll.</p>
+                  <button
+                    className="button"
+                    disabled={!session?.authenticated || locked}
+                    onClick={() => picker.current?.click()}
+                  >
+                    Choose photos <span aria-hidden="true">↗</span>
+                  </button>
+                  <input
+                    ref={picker}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    multiple
+                    hidden
+                    onChange={(event) => {
+                      add(Array.from(event.target.files || []));
+                      event.target.value = '';
+                    }}
+                  />
+                  <small>
+                    {session?.authenticated
+                      ? 'JPG, PNG or WebP · Up to 50 MB each · 20 photos'
+                      : 'Connect a music service to add photos.'}
+                  </small>
+                </div>
+                {session?.authenticated && !session.capabilities.recognition && (
+                  <p className="helper">
+                    Photo recognition isn’t configured yet. You can still add photos and search for
+                    each album yourself.
+                  </p>
+                )}
+                {scanner.error && (
+                  <p className="alert" role="alert">
+                    {scanner.error}
+                  </p>
+                )}
               </div>
-              {session?.authenticated && !session.capabilities.recognition && (
-                <p className="helper">
-                  Photo recognition isn’t configured yet. You can still add photos and search for
-                  each album yourself.
+              <div
+                className="source-panel"
+                role="tabpanel"
+                id={sourcePanelId('describe')}
+                aria-labelledby={sourceTabId('describe')}
+                hidden={!fromDescription}
+              >
+                <p>
+                  Tell us a mood, a moment or a story. Gemini suggests songs; you choose what stays.
                 </p>
-              )}
-              {scanner.error && (
-                <p className="alert" role="alert">
-                  {scanner.error}
-                </p>
-              )}
+                <DescribeForm
+                  connected={!!session?.authenticated}
+                  available={!!session?.capabilities.recognition}
+                  locked={locked}
+                  describing={describer.describing}
+                  described={!!describer.songs.length}
+                  error={describer.error}
+                  onDescribe={(description) => void describer.describe(description)}
+                  onCancel={describer.cancel}
+                />
+              </div>
             </section>
-            {!!scanner.items.length && (
+            {fromDescription && !!describer.songs.length && (
+              <section className="review-section">
+                <div className="section-heading">
+                  <h2>
+                    <span className="section-number">03</span> Looking like your kind of mix.
+                  </h2>
+                  <span>{describer.songs.length} songs</span>
+                </div>
+                <p className="helper">
+                  Gemini suggested these from your description. Remove anything that doesn’t fit,
+                  and search for or remove each marked song.
+                </p>
+                <ol className="song-list panel">
+                  {describer.songs.map((song, index) => (
+                    <ReviewSong
+                      key={song.id}
+                      song={song}
+                      number={index + 1}
+                      service={service}
+                      repeated={repeated.has(song.id)}
+                      locked={locked}
+                      onChoose={(track) => describer.choose(song.id, track)}
+                      onRemove={() => describer.remove(song.id)}
+                    />
+                  ))}
+                </ol>
+              </section>
+            )}
+            {!fromDescription && !!scanner.items.length && (
               <section className="review-section">
                 <div className="section-heading">
                   <h2>
@@ -405,8 +506,10 @@ export default function Home() {
               />
               <div className="mix-counts">
                 <div>
-                  <strong>{albums.length.toString().padStart(2, '0')}</strong>
-                  <span>albums</span>
+                  <strong>
+                    {(fromDescription ? toFix : albums.length).toString().padStart(2, '0')}
+                  </strong>
+                  <span>{fromDescription ? 'to fix' : 'albums'}</span>
                 </div>
                 <div>
                   <strong>
@@ -434,13 +537,15 @@ export default function Home() {
                 <span aria-hidden="true">▶</span>
               </button>
               <p className="helper">
-                {trackIds.length > 500
-                  ? 'Choose 500 tracks or fewer. Open an album’s track list to deselect songs.'
-                  : unresolved
-                    ? 'Review every album before creating your playlist.'
-                    : albums.length > 0 && !trackIds.length
-                      ? 'Choose at least one track from your albums to create a playlist.'
-                      : 'Your albums, in your order. Ready when you are.'}
+                {fromDescription
+                  ? describedHelp(describer.describing, describer.songs.length, toFix)
+                  : trackIds.length > 500
+                    ? 'Choose 500 tracks or fewer. Open an album’s track list to deselect songs.'
+                    : unresolved
+                      ? 'Review every album before creating your playlist.'
+                      : albums.length > 0 && !trackIds.length
+                        ? 'Choose at least one track from your albums to create a playlist.'
+                        : 'Your albums, in your order. Ready when you are.'}
               </p>
               {publisher.pending && (
                 <PublishResult
@@ -452,7 +557,9 @@ export default function Home() {
                     if (publisher.clear() && frozenDraft) setName(frozenDraft.name);
                   }}
                   onNewMix={(acknowledged) => {
-                    if (publisher.clear(acknowledged)) scanner.reset();
+                    if (!publisher.clear(acknowledged)) return;
+                    if (fromDescription) describer.reset();
+                    else scanner.reset();
                   }}
                 />
               )}

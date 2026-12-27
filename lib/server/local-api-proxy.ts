@@ -10,9 +10,10 @@ const routes: Record<string, RegExp[]> = {
     /^auth\/apple\/developer-token$/,
     /^albums\/search$/,
     /^albums\/[A-Za-z0-9_-]+$/,
+    /^tracks\/search$/,
     /^playlist-operations\/[A-Za-z0-9_-]+$/,
   ],
-  POST: [/^auth\/apple\/session$/, /^recognize$/, /^playlists$/],
+  POST: [/^auth\/apple\/session$/, /^recognize$/, /^describe$/, /^playlists$/],
   DELETE: [/^session$/],
 };
 
