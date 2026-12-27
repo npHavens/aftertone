@@ -1599,6 +1599,7 @@ def test_removing_a_photo_while_the_model_is_busy_stops_the_retries(
     response = recognize(client)
     assert response.status_code == 499
     assert response.json()["code"] == "cancelled"
+    assert response.json()["message"] == "Recognition was cancelled."
     assert len(model.calls) == 1
 
 
@@ -1677,7 +1678,9 @@ def test_described_songs_resolve_to_the_catalog_tracks_that_match(recognition):
     assert response.status_code == 200
     songs = response.json()["songs"]
     assert [song["proposal"]["title"] for song in songs] == ["Hey Jude", "Ain't No Sunshine"]
+    assert songs[0]["status"] == "found"
     assert songs[0]["track"]["id"] == "real"
+    assert songs[1]["status"] == "not_found"
     assert songs[1]["track"] is None
     assert sorted(searches) == ["Bill Withers Ain't No Sunshine", "The Beatles Hey Jude"]
 
@@ -1715,23 +1718,15 @@ def test_unplayable_and_extra_proposals_are_left_out(recognition):
     described = describe(client).json()["songs"]
     assert len(described) == 15
     assert described[0]["proposal"] == {"artist": "Artist 0", "title": "Song 0"}
-    assert described[3]["track"] is None
+    assert described[3]["status"] == "not_found"
     assert described[4]["track"]["id"] == "id4"
 
 
-@pytest.mark.parametrize("description", ["", "x" * 301])
+@pytest.mark.parametrize("description", ["", "   ", "x" * 301])
 def test_a_description_is_required_and_capped(recognition, description):
     client, model = recognition
     response = describe(client, description)
     assert response.status_code == 422
-    assert response.json()["code"] == "invalid_request"
-    assert model.calls == []
-
-
-def test_a_blank_description_is_rejected_before_gemini(recognition):
-    client, model = recognition
-    response = describe(client, "   ")
-    assert response.status_code == 400
     assert response.json()["code"] == "invalid_request"
     assert model.calls == []
 
@@ -1789,8 +1784,89 @@ def test_a_failed_lookup_leaves_only_that_song_unresolved(recognition):
 
     client.app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
     songs = describe(client).json()["songs"]
+    assert songs[0]["status"] == "lookup_failed"
     assert songs[0]["track"] is None
     assert songs[1]["track"]["id"] == "sunshine"
+
+
+def test_a_rate_limited_lookup_is_unchecked_not_missing(recognition):
+    client, model = recognition
+    model.reply = PROPOSALS
+
+    def upstream(request):
+        if "Hey Jude" in request.url.params["q"]:
+            return httpx.Response(429)
+        track = spotify_track("sunshine", "Bill Withers", "Ain't No Sunshine")
+        return httpx.Response(200, json={"tracks": {"items": [track]}})
+
+    client.app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    songs = describe(client).json()["songs"]
+    assert [song["status"] for song in songs] == ["lookup_failed", "found"]
+
+
+def test_songs_not_looked_up_within_the_time_limit_are_unchecked(recognition, monkeypatch):
+    client, model = recognition
+    model.reply = PROPOSALS
+    monkeypatch.setattr("app.main.DESCRIBE_TIME_LIMIT_SECONDS", 0)
+    lookups = []
+    client.app.state.providers.http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: lookups.append(request) or httpx.Response(500)
+        )
+    )
+    songs = describe(client).json()["songs"]
+    assert [song["status"] for song in songs] == ["lookup_failed", "lookup_failed"]
+    assert lookups == []
+
+
+def test_song_lookups_have_their_own_short_timeout(recognition):
+    client, model = recognition
+    model.reply = '{"songs": [{"artist": "The Beatles", "title": "Hey Jude"}]}'
+    timeouts = []
+
+    def upstream(request):
+        timeouts.append(request.extensions["timeout"]["read"])
+        return httpx.Response(200, json={"tracks": {"items": []}})
+
+    client.app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    assert describe(client).json()["songs"][0]["status"] == "not_found"
+    assert timeouts == [8]
+
+
+def test_describing_is_limited_to_ten_a_minute(recognition):
+    client, model = recognition
+    model.reply = '{"songs": []}'
+    for _ in range(10):
+        assert describe(client).status_code == 200
+    response = describe(client)
+    assert response.status_code == 429
+    assert response.json()["code"] == "rate_limited"
+    assert len(model.calls) == 10
+
+
+def test_a_description_abandoned_during_the_model_call_looks_nothing_up(recognition, monkeypatch):
+    client, model = recognition
+    model.reply = PROPOSALS
+    checks = []
+    lookups = []
+
+    async def is_disconnected(self):
+        # Connected for the check before the model call, gone by the one after it.
+        checks.append(True)
+        return len(checks) > 1
+
+    monkeypatch.setattr(Request, "is_disconnected", is_disconnected)
+    client.app.state.providers.http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: lookups.append(request) or httpx.Response(500)
+        )
+    )
+    response = describe(client)
+    assert response.status_code == 499
+    assert response.json()["code"] == "cancelled"
+    assert response.json()["message"] == "Description was cancelled."
+    assert len(model.calls) == 1
+    assert lookups == []
 
 
 def test_an_expired_connection_fails_the_whole_description(recognition):
@@ -1860,6 +1936,34 @@ def test_track_search_returns_only_playable_songs(recognition):
     assert searches[0]["q"] == "hey jude"
     assert searches[0]["type"] == "track"
     assert searches[0]["market"] == "from_token"
+
+
+def test_described_and_searched_songs_skip_the_publish_check(recognition):
+    client, model = recognition
+    model.reply = '{"songs": [{"artist": "The Beatles", "title": "Hey Jude"}]}'
+    checked = []
+
+    def upstream(request):
+        if request.url.path == "/v1/search":
+            items = [
+                spotify_track("jude", "The Beatles", "Hey Jude"),
+                spotify_track("other", "The Beatles", "Let It Be"),
+                # Search results without is_playable weren't checked for the user's market.
+                {**spotify_track("unknown", "The Beatles", "Yesterday"), "is_playable": None},
+            ]
+            return httpx.Response(200, json={"tracks": {"items": items}})
+        if request.method == "GET":
+            track_id = request.url.path.rsplit("/", 1)[-1]
+            checked.append(track_id)
+            return httpx.Response(200, json={"id": track_id, "is_playable": True})
+        return spotify_writes(request)
+
+    client.app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    assert describe(client).json()["songs"][0]["track"]["id"] == "jude"
+    assert client.get("/api/tracks/search", params={"q": "beatles"}).status_code == 200
+    operation = publish_tracks(client, ["jude", "other", "unknown"])
+    assert operation["status"] == "completed"
+    assert checked == ["unknown"]
 
 
 @pytest.mark.parametrize("q", ["", "   ", "x" * 301])

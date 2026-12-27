@@ -28,11 +28,17 @@ from app.matching import track_matches
         ),
         (("The Beatles", "Hey Jude"), ("The Beatles", "Hey Jude (Remastered 2015)")),
         (("Fleetwood Mac", "Dreams"), ("Fleetwood Mac", "Dreams [2004 Remaster]")),
+        # Other release notes don't matter either.
+        (("Queen", "Bohemian Rhapsody"), ("Queen", "Bohemian Rhapsody - Remastered 2011")),
+        (("Oasis", "Wonderwall"), ("Oasis", "Wonderwall - 2014 Remastered Version")),
+        (("Prince", "Kiss"), ("Prince", "Kiss - Single Version")),
+        (("Toto", "Africa"), ("Toto", "Africa - Radio Edit")),
         # Featured artists in the catalog title don't matter.
         (
             ("Lil Nas X", "Old Town Road"),
-            ("Lil Nas X, Billy Ray Cyrus", "Old Town Road (feat. Billy Ray Cyrus) - Remix"),
+            ("Lil Nas X, Billy Ray Cyrus", "Old Town Road (feat. Billy Ray Cyrus)"),
         ),
+        (("Marshmello", "Happier"), ("Marshmello, Bastille", "Happier (with Bastille)")),
         # The proposed artist only has to be one of the track's artists.
         (("Billy Ray Cyrus", "Old Town Road"), ("Lil Nas X, Billy Ray Cyrus", "Old Town Road")),
         # A featured artist in the proposal doesn't matter either.
@@ -73,6 +79,21 @@ def test_the_same_song_matches(proposal, track):
         (("Prince", "Rain"), ("Prince", "Purple Rain")),
         # An artist whose name only contains the proposed one.
         (("Queen", "Under Pressure"), ("Queensryche", "Under Pressure")),
+        # Part of a group's name, which only a catalog credit is split into.
+        (("Earth, Wind & Fire", "September"), ("Fire", "September")),
+        # A different recording of the song, marked in the title.
+        (("Toto", "Africa"), ("Toto", "Africa - Live")),
+        (("Toto", "Africa"), ("Toto", "Africa (Live at Wembley)")),
+        (("Toto", "Africa"), ("Toto", "Africa - Demo")),
+        (("Toto", "Africa"), ("Toto", "Africa (Instrumental)")),
+        (("Toto", "Africa"), ("Toto", "Africa - Acoustic")),
+        (("Toto", "Africa"), ("Toto", "Africa (Karaoke Version)")),
+        (("Lil Nas X", "Old Town Road"), ("Lil Nas X, Billy Ray Cyrus", "Old Town Road - Remix")),
+        # A different part of a multi-part piece.
+        (
+            ("Pink Floyd", "Shine On You Crazy Diamond (Parts I-V)"),
+            ("Pink Floyd", "Shine On You Crazy Diamond (Parts VI-IX)"),
+        ),
         # Only part of a two-name credit that isn't split into artists.
         (("Simon", "The Boxer"), ("Simon and Garfunkel", "The Boxer")),
         # A title that differs from the proposal beyond a version note.

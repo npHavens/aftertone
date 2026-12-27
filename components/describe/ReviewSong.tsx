@@ -8,12 +8,30 @@ interface ReviewSongProps {
   song: DraftSong;
   number: number;
   service: string;
+  // An earlier song in the list already has this song's track.
+  repeated: boolean;
   locked: boolean;
   onChoose: (track: ProviderTrack) => void;
   onRemove: () => void;
 }
 
-export function ReviewSong({ song, number, service, locked, onChoose, onRemove }: ReviewSongProps) {
+function songStatus(song: DraftSong, service: string, repeated: boolean): string | null {
+  if (song.status === 'lookup_failed') return `Couldn’t check ${service} right now`;
+  if (song.status === 'not_found') return `Not found on ${service}`;
+  if (repeated) return 'Already in this playlist';
+
+  return null;
+}
+
+export function ReviewSong({
+  song,
+  number,
+  service,
+  repeated,
+  locked,
+  onChoose,
+  onRemove,
+}: ReviewSongProps) {
   const [searching, setSearching] = useState(false);
   const searchId = useId();
   const searchButton = useRef<HTMLButtonElement>(null);
@@ -21,6 +39,7 @@ export function ReviewSong({ song, number, service, locked, onChoose, onRemove }
   // A found song shows the catalog's own title and artist, which is what will be added.
   const title = track?.title ?? proposal.title;
   const link = serviceLink(track?.url);
+  const status = songStatus(song, service, repeated);
 
   const closeSearch = () => {
     setSearching(false);
@@ -43,16 +62,14 @@ export function ReviewSong({ song, number, service, locked, onChoose, onRemove }
               </a>
             )}
           </small>
-          {!track && <span className="match-status">Not found on {service}</span>}
+          {status && <span className="match-status">{status}</span>}
         </div>
         <div className="album-actions">
           <button
             ref={searchButton}
             className="text-button"
             disabled={locked}
-            aria-label={
-              track ? `Find another match for ${proposal.title}` : `Search for ${proposal.title}`
-            }
+            aria-label={track ? `Find another match for ${title}` : `Search for ${title}`}
             aria-expanded={searching}
             aria-controls={searching ? searchId : undefined}
             onClick={() => setSearching(!searching)}

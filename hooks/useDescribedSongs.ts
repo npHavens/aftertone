@@ -53,7 +53,11 @@ export function useDescribedSongs(csrf: string | undefined, sessionIdentity: str
   }
 
   const choose = (id: string, track: ProviderTrack) =>
-    setSongs((current) => current.map((song) => (song.id === id ? { ...song, track } : song)));
+    setSongs((current) =>
+      current.map((song): DraftSong =>
+        song.id === id ? { ...song, status: 'found', track } : song,
+      ),
+    );
 
   const remove = (id: string) => setSongs((current) => current.filter((song) => song.id !== id));
 

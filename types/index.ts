@@ -74,17 +74,15 @@ export interface RecognitionResult {
   evidence: string;
 }
 
-// Mirrors DescribedSong in backend/app/main.py; change both together. track is null when no
-// catalog track matched the proposal.
-export interface DescribedSong {
-  proposal: { artist: string; title: string };
-  track: ProviderTrack | null;
-}
+// Mirrors DescribedSong in backend/app/main.py; change both together. A song is not_found when
+// the catalog had no matching track, and lookup_failed when the lookup itself failed, so it
+// wasn't checked.
+export type DescribedSong = { proposal: { artist: string; title: string } } & (
+  { status: 'found'; track: ProviderTrack } | { status: 'not_found' | 'lookup_failed'; track: null }
+);
 
 // A described song in the playlist being reviewed. The user can find a track or remove it.
-export interface DraftSong extends DescribedSong {
-  id: string;
-}
+export type DraftSong = DescribedSong & { id: string };
 
 export interface ScanItem {
   id: string;

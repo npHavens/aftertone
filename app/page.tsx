@@ -17,7 +17,7 @@ import { useSession } from '@/hooks/useSession';
 import { useScanner } from '@/hooks/useScanner';
 import { useDescribedSongs } from '@/hooks/useDescribedSongs';
 import { api, ApiError, errorMessage } from '@/lib/api';
-import { describedTrackIds, selectedTrackIds } from '@/lib/playlist-selection';
+import { describedTrackIds, repeatedSongIds, selectedTrackIds } from '@/lib/playlist-selection';
 import { usePublishOperation } from '@/hooks/usePublishOperation';
 import { PublishResult } from '@/components/playlist/PublishResult';
 
@@ -34,11 +34,11 @@ declare global {
   }
 }
 
-function describedHelp(describing: boolean, songCount: number, notFound: number): string {
+function describedHelp(describing: boolean, songCount: number, toFix: number): string {
   if (describing) return 'Picking songs for your description…';
   if (!songCount) return 'Describe a mood, a moment or a story to get song suggestions.';
-  if (notFound === 1) return 'Search for or remove the song we couldn’t find.';
-  if (notFound) return `Search for or remove the ${notFound} songs we couldn’t find.`;
+  if (toFix === 1) return 'Search for or remove the marked song.';
+  if (toFix) return `Search for or remove the ${toFix} marked songs.`;
 
   return 'Your songs, in this order. Ready when you are.';
 }
@@ -79,7 +79,9 @@ export default function Home() {
     ? describedTrackIds(describer.songs)
     : selectedTrackIds(scanner.items);
 
-  const notFound = describer.songs.filter((song) => !song.track).length;
+  // Songs without a track, or whose track an earlier song has, can't go into the playlist.
+  const repeated = repeatedSongIds(describer.songs);
+  const toFix = describer.songs.filter((song) => !song.track).length + repeated.size;
 
   const frozenDraft = publisher.pending
     ? (JSON.parse(publisher.pending.body) as { name: string; trackIds: string[] })
@@ -87,7 +89,7 @@ export default function Home() {
 
   // Every song or album shown is in the playlist, so each must be resolved or removed first.
   const unresolved = fromDescription
-    ? describer.describing || notFound > 0
+    ? describer.describing || toFix > 0
     : scanner.items.some((item) => item.status !== 'confirmed');
 
   const hasDraft = fromDescription ? !!describer.songs.length : !!scanner.items.length;
@@ -432,7 +434,7 @@ export default function Home() {
                 </div>
                 <p className="helper">
                   Gemini suggested these from your description. Remove anything that doesn’t fit,
-                  and search for or remove each song we couldn’t find.
+                  and search for or remove each marked song.
                 </p>
                 <ol className="song-list panel">
                   {describer.songs.map((song, index) => (
@@ -441,6 +443,7 @@ export default function Home() {
                       song={song}
                       number={index + 1}
                       service={service}
+                      repeated={repeated.has(song.id)}
                       locked={locked}
                       onChoose={(track) => describer.choose(song.id, track)}
                       onRemove={() => describer.remove(song.id)}
@@ -504,9 +507,9 @@ export default function Home() {
               <div className="mix-counts">
                 <div>
                   <strong>
-                    {(fromDescription ? notFound : albums.length).toString().padStart(2, '0')}
+                    {(fromDescription ? toFix : albums.length).toString().padStart(2, '0')}
                   </strong>
-                  <span>{fromDescription ? 'not found' : 'albums'}</span>
+                  <span>{fromDescription ? 'to fix' : 'albums'}</span>
                 </div>
                 <div>
                   <strong>
@@ -535,7 +538,7 @@ export default function Home() {
               </button>
               <p className="helper">
                 {fromDescription
-                  ? describedHelp(describer.describing, describer.songs.length, notFound)
+                  ? describedHelp(describer.describing, describer.songs.length, toFix)
                   : trackIds.length > 500
                     ? 'Choose 500 tracks or fewer. Open an album’s track list to deselect songs.'
                     : unresolved

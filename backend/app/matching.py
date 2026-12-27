@@ -3,13 +3,24 @@
 import re
 import unicodedata
 
-# Where one artist's name ends and the next begins. Spotify tracks list artists joined with ", "
-# (see Providers.track_shape), and Apple Music credits collaborations as "A & B" or "A feat. B".
+# Where one artist's name ends and the next begins in a catalog credit. Spotify tracks list
+# artists joined with ", " (see Providers.track_shape), and Apple Music credits collaborations as
+# "A & B" or "A feat. B".
 ARTIST_SEPARATOR = re.compile(r"\s*,\s*|\s+&\s+|\s+(?:feat\.?|ft\.?|featuring)\s+", re.IGNORECASE)
-# Version notes that catalogs append to a title: everything after " - ", such as
-# " - Remastered 2009", and trailing bracketed notes, such as "(feat. Billy Ray Cyrus)".
-VERSION_SUFFIX = re.compile(r"\s+-\s.*$")
-BRACKETED_SUFFIX = re.compile(r"(?:\s*[(\[][^()\[\]]*[)\]])+\s*$")
+# A proposed credit is split only before a featured artist. Its "," and "&" usually belong to one
+# name, such as "Earth, Wind & Fire", whose parts must not match other artists.
+FEATURING = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\s+", re.IGNORECASE)
+# A note a catalog appends to a title, after " - " or in trailing brackets.
+TITLE_NOTE = re.compile(r"\s+-\s+([^()\[\]]+)$|\s*[(\[]([^()\[\]]*)[)\]]$")
+# Notes that describe a release or credit rather than a different recording: remasters, years,
+# mono or stereo, single or album versions, radio edits and featured artists. Anything else,
+# such as Live, Demo, Instrumental, Acoustic, Remix or "Parts 6-9", stays part of the title.
+RELEASE_NOTE = re.compile(
+    r"(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?(?:\s+version)?|\d{4}"
+    r"|(?:mono|stereo)(?:\s+version)?|(?:single|album|radio)\s+version|radio\s+edit"
+    r"|(?:feat\.?|ft\.?|featuring|with)\s+.+",
+    re.IGNORECASE,
+)
 
 
 def normalize(text: str) -> str:
@@ -20,19 +31,22 @@ def normalize(text: str) -> str:
     return " ".join(words.split())
 
 
-def artist_names(credit: str) -> set[str]:
-    """Return the normalized artist credit, both as a whole and as each artist named in it.
-
-    The whole credit is kept because some names contain a separator, such as "Simon & Garfunkel".
-    """
-    names = {normalize(credit), *(normalize(name) for name in ARTIST_SEPARATOR.split(credit))}
-    names.discard("")
-    return names
+def names(credit: str, separator: re.Pattern[str]) -> set[str]:
+    """Return the normalized credit, both as a whole and as each name the separator splits off."""
+    found = {normalize(credit), *(normalize(name) for name in separator.split(credit))}
+    found.discard("")
+    return found
 
 
 def base_title(title: str) -> str:
-    """Return the normalized title without the version notes catalogs append to it."""
-    return normalize(BRACKETED_SUFFIX.sub("", VERSION_SUFFIX.sub("", title)))
+    """Return the normalized title without the release notes catalogs append to it."""
+    title = title.strip()
+    while note := TITLE_NOTE.search(title):
+        text = (note.group(1) or note.group(2) or "").strip()
+        if not RELEASE_NOTE.fullmatch(text):
+            break
+        title = title[: note.start()].rstrip()
+    return normalize(title)
 
 
 def track_matches(
@@ -40,12 +54,14 @@ def track_matches(
 ) -> bool:
     """Return whether a catalog track is the proposed song.
 
-    The catalog's top search result is often a different song, a cover or a karaoke version,
-    and putting it in the playlist instead would be a silent substitution. So the titles must be
-    the same apart from version notes, and one artist must appear in both credits. Case,
-    accents, punctuation and "&" versus "and" don't count as differences.
+    The catalog's top search result is often a different song, a cover, a live take or a karaoke
+    version, and putting it in the playlist instead would be a silent substitution. So the titles
+    must be the same apart from release notes, such as " - Remastered 2009" or "(feat. ...)", and
+    one artist must appear in both credits. Case, accents, punctuation and "&" versus "and" don't
+    count as differences.
     """
     title = base_title(proposed_title)
     if not title or title != base_title(track_title):
         return False
-    return not artist_names(proposed_artist).isdisjoint(artist_names(track_artist))
+    proposed = names(proposed_artist, FEATURING)
+    return not proposed.isdisjoint(names(track_artist, ARTIST_SEPARATOR))
