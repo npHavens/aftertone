@@ -17,7 +17,8 @@ Aftertone is the product, repository (`npHavens/aftertone`) and package name. It
 - Start with [the product/backend plan](docs/plans/aftertone-backend.md) and [the frontend/Figma plan](docs/plans/aftertone-frontend.md).
 - Brand direction: **retro and fun**, now with a **blocky 1990s computer font** (user revision September 8). Keep warm cream, burnt orange, mustard, chocolate and tactile controls. The earlier flowing 1970s lettering is a historical exploration. See [the design brief](docs/design/aftertone-brand.md).
 - **Local-only development. No deployment, publishing, or cloud provisioning.** Implement and test locally; external provider calls require configured credentials. Do not change existing GCP resources.
-- First release: connect Spotify or Apple Music, upload album photos, review/correct matches, create a real playlist. AI-generated playlists are a **future feature**; do not build them or show a working generation control in v1.
+- First release: connect Spotify or Apple Music, upload album photos, review/correct matches, create a real playlist.
+- **Describe a playlist** (Nick, 2026-12-26) is the second way to make a playlist. The user types a mood, moment or story; Gemini proposes songs from that text alone; the selected provider resolves each proposal to a real track; and the user confirms the list before the same publish flow creates the playlist. Other AI-generated playlist features, such as suggestions seeded from catalog data or generation the user didn't ask for, remain future work.
 - Use format-neutral names for new concepts (`ScanItem`, `PlaylistDraft`, `RecognitionResult`), rather than adding more CD-specific types.
 - July/August Discify documents under `docs/superpowers/` are historical. The September Aftertone plans supersede their conflicting model, cookie, branding, and provider API assumptions. The new architecture is a proposal until implemented.
 
@@ -96,6 +97,12 @@ This rule is a copy of the shared standard's, kept here for reviewers that read 
 - Gemini sees only the user's photo. Flag sending Spotify or Apple Music catalog data into a prompt; Spotify's developer policy forbids feeding its content to AI models.
 - Safe path: an unrecognized or unconfigured photo goes to manual catalog search.
 
-### v1 scope
+### Describe a playlist
 
-- Flag any working control, endpoint or background job for AI-generated or prompt-described playlists. It is a future feature; v1 is album photos to confirmed matches to a playlist. Copy that describes it as coming later is fine.
+- Gemini sees only the user's description. Flag sending Spotify or Apple Music catalog data into a prompt, including asking the model to re-rank, correct or fill in resolved matches. The model rules under "Recognition is a proposal" apply too: no default model and no silent fallback.
+- Proposed songs are suggestions, like a recognized album. Flag any path that publishes them before the user confirms the list, silently substitutes a proposal that didn't resolve, or pads the list with demo, random or cached tracks.
+- Safe path: a proposal that doesn't resolve is shown as not found, with manual search.
+
+### Scope
+
+- Flag any working control, endpoint or background job for other AI-generated playlists, such as suggestions seeded from catalog data or generation the user didn't ask for. They are future features. Copy that describes them as coming later is fine.
