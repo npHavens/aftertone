@@ -1400,6 +1400,37 @@ def test_removing_a_photo_while_the_model_is_busy_stops_the_retries(
     assert len(model.calls) == 1
 
 
+def test_overloaded_model_is_retried_like_a_busy_one(recognition, no_retry_wait):
+    client, model = recognition
+    model.failures = [vertex_error(503, "UNAVAILABLE")]
+    model.reply = '{"recognized": false, "artist": "", "title": ""}'
+    response = recognize(client)
+    assert response.status_code == 200
+    assert len(model.calls) == 2
+
+
+def test_retry_that_could_outlast_the_time_limit_is_not_started(
+    recognition, no_retry_wait, monkeypatch
+):
+    client, model = recognition
+    model.failures = [busy() for _ in range(4)]
+    # Shorter than one call's timeout, so no retry could end in time.
+    monkeypatch.setattr("app.main.RECOGNITION_TIME_LIMIT_SECONDS", 30)
+    response = recognize(client)
+    assert response.status_code == 503
+    assert response.json()["code"] == "recognition_busy"
+    assert len(model.calls) == 1
+
+
+def test_timed_out_model_call_is_not_retried(recognition, no_retry_wait):
+    client, model = recognition
+    model.failures = [httpx.ReadTimeout("The Gemini call timed out.")]
+    response = recognize(client)
+    assert response.status_code == 502
+    assert response.json()["code"] == "recognition_unavailable"
+    assert len(model.calls) == 1
+
+
 @pytest.mark.parametrize(
     "album_response",
     [
