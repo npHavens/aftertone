@@ -45,13 +45,12 @@ export function DescribeForm({
         maxLength={maxLength}
         rows={4}
         disabled={!usable}
-        placeholder="Songs for a rainy Sunday morning, coffee on, nowhere to be."
+        placeholder="Late-90s shoegaze for a night drive, nothing too famous."
         aria-describedby={`${fieldId}-hint`}
         onChange={(event) => setDescription(event.target.value)}
       />
       <small id={`${fieldId}-hint`}>
-        A mood, a moment or a story. You’ll get up to 15 songs to review. {description.length}/
-        {maxLength}
+        You’ll get up to 15 songs to review. {description.length}/{maxLength}
       </small>
       <div className="describe-actions">
         <button className="button" disabled={!usable || describing || !trimmed}>

@@ -34,9 +34,12 @@ declare global {
   }
 }
 
+// Start a new mix resets the name to this, so a finished playlist's name isn't reused by accident.
+const defaultPlaylistName = 'My rediscovered favorites';
+
 function describedHelp(describing: boolean, songCount: number, toFix: number): string {
   if (describing) return 'Picking songs for your description…';
-  if (!songCount) return 'Describe a mood, a moment or a story to get song suggestions.';
+  if (!songCount) return 'Describe what you want to hear to get song suggestions.';
   if (toFix === 1) return 'Search for or remove the marked song.';
   if (toFix) return `Search for or remove the ${toFix} marked songs.`;
 
@@ -58,13 +61,15 @@ export default function Home() {
 
   const describer = useDescribedSongs(session?.csrfToken, sessionIdentity);
   const [source, setSource] = useState<PlaylistSource>('photos');
+  // A new key empties the description box once its mix is published and the user starts anew.
+  const [describeFormKey, setDescribeFormKey] = useState(0);
   const fromDescription = source === 'describe';
 
   const [notice, setNotice] = useState('');
   const [connecting, setConnecting] = useState(false);
   const [kitLoaded, setKitLoaded] = useState(false);
   const [kitReady, setKitReady] = useState(false);
-  const [name, setName] = useState('My rediscovered favorites');
+  const [name, setName] = useState(defaultPlaylistName);
   const publisher = usePublishOperation(session);
   const { operation, busy: publishing, locked } = publisher;
   const [dragging, setDragging] = useState(false);
@@ -327,7 +332,7 @@ export default function Home() {
               <div className="section-heading">
                 <h2>
                   <span className="section-number">02</span>{' '}
-                  {fromDescription ? 'Set the mood.' : 'Give your shelf a spin.'}
+                  {fromDescription ? 'Say the word.' : 'Give your shelf a spin.'}
                 </h2>
                 {hasDraft && (
                   <button
@@ -410,9 +415,11 @@ export default function Home() {
                 hidden={!fromDescription}
               >
                 <p>
-                  Tell us a mood, a moment or a story. Gemini suggests songs; you choose what stays.
+                  An artist, a genre, an era, a mood or a moment: describe what you want to hear.
+                  Gemini suggests songs; you choose what stays.
                 </p>
                 <DescribeForm
+                  key={describeFormKey}
                   connected={!!session?.authenticated}
                   available={!!session?.capabilities.recognition}
                   locked={locked}
@@ -558,8 +565,16 @@ export default function Home() {
                   }}
                   onNewMix={(acknowledged) => {
                     if (!publisher.clear(acknowledged)) return;
-                    if (fromDescription) describer.reset();
-                    else scanner.reset();
+
+                    // Only the published draft is cleared: the other tab's draft wasn't published.
+                    if (fromDescription) {
+                      describer.reset();
+                      setDescribeFormKey((key) => key + 1);
+                    } else {
+                      scanner.reset();
+                    }
+
+                    setName(defaultPlaylistName);
                   }}
                 />
               )}
