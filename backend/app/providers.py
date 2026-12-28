@@ -499,13 +499,15 @@ class Providers:
         for start in range(0, len(ids), APPLE_SONG_BATCH):
             batch = ids[start : start + APPLE_SONG_BATCH]
             result = await self.request(session, "GET", path, params={"ids": ",".join(batch)})
-            found = {song.get("id"): song for song in result.get("data", [])}
+            # A reply that isn't shaped as expected confirms nothing, so its tracks fail the check.
+            songs = [song for song in result.get("data") or [] if isinstance(song, dict)]
+            found = {song.get("id"): song for song in songs}
             for track_id in batch:
                 song = found.get(track_id)
                 if (
                     not song
                     or song.get("type") != "songs"
-                    or not song.get("attributes", {}).get("playParams")
+                    or not (song.get("attributes") or {}).get("playParams")
                 ):
                     raise unavailable_track()
 

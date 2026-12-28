@@ -492,11 +492,7 @@ def test_partial_publish_retains_checkpoint_without_replay(setup, service):
         if request.method == "GET" and service == "spotify":
             return httpx.Response(200, json={"id": request.url.path.rsplit("/", 1)[-1]})
         if request.method == "GET":
-            songs = [
-                {"id": track_id, "type": "songs", "attributes": {"playParams": {"id": track_id}}}
-                for track_id in request.url.params["ids"].split(",")
-            ]
-            return httpx.Response(200, json={"data": songs})
+            return apple_lookup_reply(request.url.params["ids"].split(","))
         writes.append(request.url.path)
         if len(writes) == 1:
             return httpx.Response(
@@ -875,69 +871,49 @@ def test_tracks_spotify_did_not_mark_playable_are_still_checked(setup):
     assert sorted(checked) == ["blocked", "unverified"]
 
 
-def test_apple_music_album_lookups_do_not_skip_the_check(setup):
-    app, client = setup
-    raw, _ = app.state.store.create(
-        {"service": "apple-music", "user_token": "u", "storefront": "us"}
-    )
-    client.cookies.set(COOKIE, raw)
-    app.state.providers.developer_token = lambda: "developer"
-    checked = []
-
-    def song(track_id):
-        return {
-            "id": track_id,
-            "type": "songs",
-            "attributes": {"name": track_id, "playParams": {"id": track_id}},
-        }
-
-    def upstream(request):
-        path = request.url.path
-        if path == "/v1/catalog/us/albums/album1":
-            album = {
-                "id": "album1",
-                "attributes": {"name": "Big album"},
-                "relationships": {"tracks": {"data": [song("track1"), song("track2")]}},
-            }
-            return httpx.Response(200, json={"data": [album]})
-        if path == "/v1/catalog/us/songs":
-            ids = request.url.params["ids"].split(",")
-            checked.extend(ids)
-            return httpx.Response(200, json={"data": [song(track_id) for track_id in ids]})
-        if path == "/v1/me/library/playlists":
-            return httpx.Response(201, json={"data": [{"id": "p1", "attributes": {}}]})
-        return httpx.Response(204)
-
-    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
-    assert client.get("/api/albums/album1").status_code == 200
-    assert publish_tracks(client, ["track1", "track2"])["status"] == "completed"
-    assert sorted(checked) == ["track1", "track2"]
+def apple_song(track_id, kind="songs", playable=True):
+    attributes = {"name": track_id}
+    if playable:
+        attributes["playParams"] = {"id": track_id}
+    return {"id": track_id, "type": kind, "attributes": attributes}
 
 
-def apple_catalog(unavailable=(), not_songs=(), failure=None):
-    """Serve Apple's multi-song lookup and playlist writes, recording each lookup's IDs.
+def apple_lookup_reply(ids, unavailable=(), without_play_params=(), other_type=()):
+    """Answer Apple's multi-song lookup as Apple does, leaving out IDs in unavailable."""
+    songs = [
+        apple_song(
+            track_id,
+            kind="music-videos" if track_id in other_type else "songs",
+            playable=track_id not in without_play_params,
+        )
+        for track_id in ids
+        if track_id not in unavailable
+    ]
+    return httpx.Response(200, json={"data": songs})
 
-    IDs in unavailable are left out of the reply, as Apple does, and IDs in not_songs come back
-    without playParams. failure, if given, answers every lookup instead.
+
+def apple_catalog(album_tracks=(), failure=None, **reply):
+    """Serve Apple's album lookup, multi-song lookup and playlist writes.
+
+    Records each multi-song lookup's IDs and each write's path. reply shapes the lookup reply,
+    as in apple_lookup_reply, and failure, if given, answers every lookup instead.
     """
     lookups = []
     writes = []
 
-    def song(track_id):
-        attributes = {"name": track_id}
-        if track_id not in not_songs:
-            attributes["playParams"] = {"id": track_id}
-        return {"id": track_id, "type": "songs", "attributes": attributes}
-
     def upstream(request):
-        if request.method == "GET" and request.url.path == "/v1/catalog/us/songs":
+        path = request.url.path
+        if path == "/v1/catalog/us/albums/album1":
+            tracks = {"data": [apple_song(track_id) for track_id in album_tracks]}
+            album = {"id": "album1", "attributes": {"name": "Big album"}}
+            return httpx.Response(
+                200, json={"data": [{**album, "relationships": {"tracks": tracks}}]}
+            )
+        if path == "/v1/catalog/us/songs":
             lookups.append(request.url.params["ids"].split(","))
-            if failure:
-                return failure
-            ids = [track_id for track_id in lookups[-1] if track_id not in unavailable]
-            return httpx.Response(200, json={"data": [song(track_id) for track_id in ids]})
-        writes.append(request.url.path)
-        if request.url.path == "/v1/me/library/playlists":
+            return failure or apple_lookup_reply(lookups[-1], **reply)
+        writes.append(path)
+        if path == "/v1/me/library/playlists":
             return httpx.Response(201, json={"data": [{"id": "p1", "attributes": {}}]})
         return httpx.Response(204)
 
@@ -950,6 +926,16 @@ def connect_apple(app, client):
     )
     client.cookies.set(COOKIE, raw)
     app.state.providers.developer_token = lambda: "developer"
+
+
+def test_apple_music_album_lookups_do_not_skip_the_check(setup):
+    app, client = setup
+    connect_apple(app, client)
+    upstream, lookups, _ = apple_catalog(album_tracks=["track1", "track2"])
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    assert client.get("/api/albums/album1").status_code == 200
+    assert publish_tracks(client, ["track1", "track2"])["status"] == "completed"
+    assert lookups == [["track1", "track2"]]
 
 
 @pytest.mark.parametrize("count, batches", [(1, [1]), (269, [269]), (300, [300]), (301, [300, 1])])
@@ -966,8 +952,22 @@ def test_apple_music_checks_tracks_up_to_300_at_a_time(setup, count, batches):
 
 @pytest.mark.parametrize(
     "catalog",
-    [{"unavailable": {"track150"}}, {"not_songs": {"track150"}}],
-    ids=["left out of the reply", "without playParams"],
+    [
+        {"unavailable": {"track150"}},
+        {"unavailable": {"track300"}},
+        {"without_play_params": {"track150"}},
+        {"other_type": {"track150"}},
+        {"failure": httpx.Response(200, json={"data": None})},
+        {"failure": httpx.Response(200, json={"data": [None]})},
+    ],
+    ids=[
+        "left out of the reply",
+        "left out of the second batch",
+        "without playParams",
+        "not a song",
+        "data is null",
+        "an entry is null",
+    ],
 )
 def test_an_unavailable_apple_track_fails_the_publish_before_any_write(setup, catalog):
     app, client = setup
