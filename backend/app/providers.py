@@ -125,8 +125,17 @@ class Providers:
         The browser token is limited to the app's origin, lasts APPLE_BROWSER_TOKEN_LIFETIME
         and is signed for every request, so each page that configures MusicKit gets all of it.
         The server token has no origin limit, lasts APPLE_SERVER_TOKEN_LIFETIME, never reaches
-        the browser and is reused until APPLE_SERVER_TOKEN_MIN_REMAINING seconds are left.
+        the browser and is reused until APPLE_SERVER_TOKEN_MIN_REMAINING seconds are left,
+        without checking the key file again.
         """
+        cached = self.apple_server_token
+        if (
+            not browser
+            and cached
+            and cached["expires"] - APPLE_SERVER_TOKEN_MIN_REMAINING > time.time()
+        ):
+            # A token already signed stays valid, so a key file moved mid-publish can't stop it.
+            return cached["token"]
         if not self.settings.capabilities()["appleMusic"]:
             raise Problem(
                 "setup_required",
@@ -138,9 +147,6 @@ class Providers:
             # so they use an unrestricted token that never reaches the browser.
             signed = self.sign_apple_token(APPLE_BROWSER_TOKEN_LIFETIME, self.settings.origin)
             return signed["token"]
-        cached = self.apple_server_token
-        if cached and cached["expires"] - APPLE_SERVER_TOKEN_MIN_REMAINING > time.time():
-            return cached["token"]
         self.apple_server_token = self.sign_apple_token(APPLE_SERVER_TOKEN_LIFETIME)
         return self.apple_server_token["token"]
 

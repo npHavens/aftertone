@@ -208,6 +208,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     The store and the provider HTTP client open when the app starts and close when it stops.
     """
     settings = settings or Settings.env()
+    if settings.apple_private_path and not settings.apple_key_available():
+        # The path itself stays out of the log, like every other configured value.
+        logger.warning("Apple Music is off: APPLE_PRIVATE_KEY_PATH doesn't name an existing file.")
     # Assigned by the lifespan, so requests need a server that runs it, as uvicorn and
     # `with TestClient(app)` do.
     store: Store

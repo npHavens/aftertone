@@ -146,6 +146,14 @@ class Settings:
         """The Apple Music signing key's file, with a leading ~ meaning the home folder."""
         return Path(self.apple_private_path).expanduser()
 
+    def apple_key_available(self) -> bool:
+        """Return whether the Apple Music signing key's file exists, or False if it can't tell."""
+        try:
+            return self.apple_key_path.is_file()
+        except (OSError, RuntimeError):
+            # A folder the backend may not search, or a ~ with no home folder to expand to.
+            return False
+
     def capabilities(self) -> Capabilities:
         """Report which features are configured."""
         key = bool(self.encryption_key)
@@ -156,7 +164,7 @@ class Settings:
             # A missing key file would fail every token, so Apple Music isn't offered without it.
             "appleMusic": key
             and all([self.apple_team, self.apple_key, self.apple_private_path])
-            and self.apple_key_path.is_file(),
+            and self.apple_key_available(),
             "recognition": bool(
                 self.project and self.location and self.model and self.vertex_verified
             ),
