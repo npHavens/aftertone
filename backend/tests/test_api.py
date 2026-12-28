@@ -489,22 +489,14 @@ def test_partial_publish_retains_checkpoint_without_replay(setup, service):
     url = "https://example.test/playlist"
 
     def upstream(request):
+        if request.method == "GET" and service == "spotify":
+            return httpx.Response(200, json={"id": request.url.path.rsplit("/", 1)[-1]})
         if request.method == "GET":
-            track_id = request.url.path.rsplit("/", 1)[-1]
-            if service == "spotify":
-                return httpx.Response(200, json={"id": track_id})
-            return httpx.Response(
-                200,
-                json={
-                    "data": [
-                        {
-                            "id": track_id,
-                            "type": "songs",
-                            "attributes": {"playParams": {"id": track_id}},
-                        }
-                    ]
-                },
-            )
+            songs = [
+                {"id": track_id, "type": "songs", "attributes": {"playParams": {"id": track_id}}}
+                for track_id in request.url.params["ids"].split(",")
+            ]
+            return httpx.Response(200, json={"data": songs})
         writes.append(request.url.path)
         if len(writes) == 1:
             return httpx.Response(
@@ -908,10 +900,10 @@ def test_apple_music_album_lookups_do_not_skip_the_check(setup):
                 "relationships": {"tracks": {"data": [song("track1"), song("track2")]}},
             }
             return httpx.Response(200, json={"data": [album]})
-        if path.startswith("/v1/catalog/us/songs/"):
-            track_id = path.rsplit("/", 1)[-1]
-            checked.append(track_id)
-            return httpx.Response(200, json={"data": [song(track_id)]})
+        if path == "/v1/catalog/us/songs":
+            ids = request.url.params["ids"].split(",")
+            checked.extend(ids)
+            return httpx.Response(200, json={"data": [song(track_id) for track_id in ids]})
         if path == "/v1/me/library/playlists":
             return httpx.Response(201, json={"data": [{"id": "p1", "attributes": {}}]})
         return httpx.Response(204)
@@ -920,6 +912,93 @@ def test_apple_music_album_lookups_do_not_skip_the_check(setup):
     assert client.get("/api/albums/album1").status_code == 200
     assert publish_tracks(client, ["track1", "track2"])["status"] == "completed"
     assert sorted(checked) == ["track1", "track2"]
+
+
+def apple_catalog(unavailable=(), not_songs=(), failure=None):
+    """Serve Apple's multi-song lookup and playlist writes, recording each lookup's IDs.
+
+    IDs in unavailable are left out of the reply, as Apple does, and IDs in not_songs come back
+    without playParams. failure, if given, answers every lookup instead.
+    """
+    lookups = []
+    writes = []
+
+    def song(track_id):
+        attributes = {"name": track_id}
+        if track_id not in not_songs:
+            attributes["playParams"] = {"id": track_id}
+        return {"id": track_id, "type": "songs", "attributes": attributes}
+
+    def upstream(request):
+        if request.method == "GET" and request.url.path == "/v1/catalog/us/songs":
+            lookups.append(request.url.params["ids"].split(","))
+            if failure:
+                return failure
+            ids = [track_id for track_id in lookups[-1] if track_id not in unavailable]
+            return httpx.Response(200, json={"data": [song(track_id) for track_id in ids]})
+        writes.append(request.url.path)
+        if request.url.path == "/v1/me/library/playlists":
+            return httpx.Response(201, json={"data": [{"id": "p1", "attributes": {}}]})
+        return httpx.Response(204)
+
+    return upstream, lookups, writes
+
+
+def connect_apple(app, client):
+    raw, _ = app.state.store.create(
+        {"service": "apple-music", "user_token": "u", "storefront": "us"}
+    )
+    client.cookies.set(COOKIE, raw)
+    app.state.providers.developer_token = lambda: "developer"
+
+
+@pytest.mark.parametrize("count, batches", [(1, [1]), (269, [269]), (300, [300]), (301, [300, 1])])
+def test_apple_music_checks_tracks_up_to_300_at_a_time(setup, count, batches):
+    app, client = setup
+    connect_apple(app, client)
+    upstream, lookups, _ = apple_catalog()
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    tracks = [f"track{i}" for i in range(count)]
+    assert publish_tracks(client, tracks)["status"] == "completed"
+    assert [len(ids) for ids in lookups] == batches
+    assert [track for ids in lookups for track in ids] == tracks
+
+
+@pytest.mark.parametrize(
+    "catalog",
+    [{"unavailable": {"track150"}}, {"not_songs": {"track150"}}],
+    ids=["left out of the reply", "without playParams"],
+)
+def test_an_unavailable_apple_track_fails_the_publish_before_any_write(setup, catalog):
+    app, client = setup
+    connect_apple(app, client)
+    upstream, _, writes = apple_catalog(**catalog)
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    operation = publish_tracks(client, [f"track{i}" for i in range(301)])
+    assert operation["status"] == "failed"
+    assert operation["code"] == "unavailable_track"
+    assert writes == []
+
+
+def test_an_unavailable_apple_track_stops_the_checks_after_its_batch(setup):
+    app, client = setup
+    connect_apple(app, client)
+    upstream, lookups, _ = apple_catalog(unavailable={"track5"})
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    operation = publish_tracks(client, [f"track{i}" for i in range(500)])
+    assert operation["code"] == "unavailable_track"
+    assert len(lookups) == 1
+
+
+def test_a_rate_limited_apple_check_can_be_published_again(setup):
+    app, client = setup
+    connect_apple(app, client)
+    upstream, _, writes = apple_catalog(failure=httpx.Response(429))
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    operation = publish_tracks(client, ["track1", "track2"])
+    assert operation["status"] == "failed"
+    assert operation["code"] == "rate_limited"
+    assert writes == []
 
 
 def test_only_tracks_without_a_recent_lookup_are_checked(setup):
@@ -1093,9 +1172,9 @@ def test_track_checks_report_the_earliest_failed_track(setup, monkeypatch):
             await track3_failed.wait()
             raise Problem("unavailable_track", "A selected track is unavailable.")
 
-    monkeypatch.setattr(providers, "validate_track", validate_track)
+    monkeypatch.setattr(providers, "validate_spotify_track", validate_track)
     with pytest.raises(Problem) as raised:
-        asyncio.run(providers.validate_tracks({}, [f"track{i}" for i in range(10)]))
+        asyncio.run(providers.validate_spotify_tracks({}, [f"track{i}" for i in range(10)]))
     assert raised.value.code == "unavailable_track"
 
 
@@ -1117,9 +1196,9 @@ def test_an_unexpected_error_starts_no_more_checks_and_leaves_none_running(setup
         await asyncio.sleep(0.01)
         in_flight -= 1
 
-    monkeypatch.setattr(providers, "validate_track", validate_track)
+    monkeypatch.setattr(providers, "validate_spotify_track", validate_track)
     with pytest.raises(Interrupted):
-        asyncio.run(providers.validate_tracks({}, [f"track{i}" for i in range(20)]))
+        asyncio.run(providers.validate_spotify_tracks({}, [f"track{i}" for i in range(20)]))
     # Track1 fails before the remaining workers check a track: each takes one from the list and
     # returns without checking it.
     assert checked == ["track0", "track1"]
@@ -1152,7 +1231,7 @@ def test_cancelling_a_publish_during_preflight_waits_for_running_checks(setup, m
             await task
         return in_flight
 
-    monkeypatch.setattr(providers, "validate_track", validate_track)
+    monkeypatch.setattr(providers, "validate_spotify_track", validate_track)
     assert asyncio.run(cancel_publish()) == 0
     stored = store.get_operation(op["id"], session["id"])
     assert (stored["status"], stored["code"], stored["message"]) == (
