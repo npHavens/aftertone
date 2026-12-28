@@ -746,6 +746,7 @@ test('a publish the server can no longer report can be acknowledged', async () =
 
   try {
     await confirmPhoto(page);
+    await page.getByLabel('Playlist name').fill('Unconfirmed playlist');
     await page.getByRole('button', { name: 'Make my playlist' }).click();
     await page.getByRole('button', { name: 'Check same request' }).click();
     await page.getByText('This publish can no longer be checked.', { exact: false }).waitFor();
@@ -753,6 +754,7 @@ test('a publish the server can no longer report can be acknowledged', async () =
     await page.getByRole('button', { name: 'I’ve checked — start a new mix' }).click();
     await page.getByRole('button', { name: 'Choose photos' }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Choose photos' }).isEnabled(), true);
+    assert.equal(await page.getByLabel('Playlist name').inputValue(), 'My rediscovered favorites');
     assert.equal(attempts, 2);
   } finally {
     await context.close();
@@ -1554,7 +1556,7 @@ test('the playlist comes from the selected tab, and arrow keys switch tabs', asy
   }
 });
 
-test('starting a new mix after a publish clears the songs and the playlist name', async () => {
+test('starting a new mix after a publish clears the description, songs and name', async () => {
   const { page, context } = await fixturePage(async (route, path) => {
     if (path !== '/api/playlists') return false;
     await route.fulfill({ json: completedPublish(2) });
@@ -1571,6 +1573,7 @@ test('starting a new mix after a publish clears the songs and the playlist name'
     assert.equal(await page.getByLabel('Playlist name').inputValue(), 'My rediscovered favorites');
     await page.getByText('Morning song').waitFor({ state: 'detached' });
     assert.equal(await page.getByLabel('Describe your playlist').isEnabled(), true);
+    assert.equal(await page.getByLabel('Describe your playlist').inputValue(), '');
   } finally {
     await context.close();
   }
