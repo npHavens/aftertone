@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from pathlib import Path
 from typing import Any, TypedDict
 from urllib.parse import urlparse
 
@@ -158,7 +157,7 @@ class Providers:
         try:
             token = jwt.encode(
                 claims,
-                Path(self.settings.apple_private_path).read_text(),
+                self.settings.apple_key_path.read_text(),
                 algorithm="ES256",
                 headers={"kid": self.settings.apple_key},
             )
