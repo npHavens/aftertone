@@ -28,6 +28,8 @@ from .matching import track_matches
 PROVIDER_TIMEOUT_SECONDS = 30
 # Spotify Development Mode has no batch track lookup, so preflight checks a few tracks at a time.
 VALIDATION_CONCURRENCY = 8
+# Apple Music's multi-song lookup takes up to this many IDs in one request.
+APPLE_SONG_BATCH = 300
 APPLE_SERVER_TOKEN_LIFETIME = 3600
 # Server calls use the token at once, so it's reused until five minutes before it expires.
 APPLE_SERVER_TOKEN_MIN_REMAINING = 300
@@ -432,7 +434,8 @@ class Providers:
         album = self.album_shape(item, service)
         # Spotify tracks it said are playable in the user's market, as preflight would. A page
         # without is_playable, such as one whose next URL dropped the market, verifies nothing.
-        # Apple Music tracks are never recorded: its preflight has no rate-limit problem to avoid.
+        # Apple Music tracks are never recorded: its preflight checks APPLE_SONG_BATCH tracks per
+        # request, so a playlist of a few hundred costs one or two requests anyway.
         verified: list[str] = []
         for _ in range(100):
             for track in page.get("items" if service == "spotify" else "data", []):
@@ -446,8 +449,8 @@ class Providers:
             page = await self.request(session, "GET", page["next"])
         raise Problem("provider_error", "Album track pagination exceeded the safety limit.", 502)
 
-    async def validate_tracks(self, session: Session, ids: list[str]) -> None:
-        """Check that every track is still available, raising the earliest track's failure."""
+    async def validate_spotify_tracks(self, session: Session, ids: list[str]) -> None:
+        """Check that every Spotify track is still available, raising the earliest failure."""
         # The workers share one list of tracks, so each finished check starts the next one and a
         # slow track never holds back the ones after it.
         tracks = iter(enumerate(ids))
@@ -459,7 +462,7 @@ class Providers:
                 if failures:
                     return
                 try:
-                    await self.validate_track(session, track_id)
+                    await self.validate_spotify_track(session, track_id)
                 except BaseException as error:
                     failures.append((index, error))
                     # Anything other than an Exception, such as cancellation, is still raised.
@@ -481,28 +484,37 @@ class Providers:
             _, error = min(failures)
             raise error
 
-    async def validate_track(self, session: Session, track_id: str) -> None:
-        """Raise unavailable_track unless the catalog still offers this song to the user."""
-        if session["data"]["service"] == "spotify":
-            # Without a market, Spotify omits is_playable and restrictions entirely.
-            track = await self.request(
-                session, "GET", "/tracks/" + track_id, params={"market": "from_token"}
-            )
-            if not spotify_track_available(track, track_id):
-                raise unavailable_track()
-            return
-        result = await self.request(
-            session,
-            "GET",
-            "/v1/catalog/" + session["data"]["storefront"] + "/songs/" + track_id,
+    async def validate_spotify_track(self, session: Session, track_id: str) -> None:
+        """Raise unavailable_track unless Spotify still offers this track to the user."""
+        # Without a market, Spotify omits is_playable and restrictions entirely.
+        track = await self.request(
+            session, "GET", "/tracks/" + track_id, params={"market": "from_token"}
         )
-        if (
-            not result.get("data")
-            or result["data"][0].get("id") != track_id
-            or result["data"][0].get("type") != "songs"
-            or not result["data"][0].get("attributes", {}).get("playParams")
-        ):
+        if not spotify_track_available(track, track_id):
             raise unavailable_track()
+
+    async def validate_apple_tracks(self, session: Session, ids: list[str]) -> None:
+        """Check Apple Music tracks APPLE_SONG_BATCH at a time with the multi-song lookup.
+
+        Raises unavailable_track for the earliest track the storefront's catalog no longer
+        offers as a playable song. The lookup leaves out IDs it doesn't have.
+        """
+        path = "/v1/catalog/" + session["data"]["storefront"] + "/songs"
+        # One batch at a time: a playlist has at most 500 tracks, so this is two requests at most.
+        for start in range(0, len(ids), APPLE_SONG_BATCH):
+            batch = ids[start : start + APPLE_SONG_BATCH]
+            result = await self.request(session, "GET", path, params={"ids": ",".join(batch)})
+            # A reply that isn't shaped as expected confirms nothing, so its tracks fail the check.
+            songs = [song for song in result.get("data") or [] if isinstance(song, dict)]
+            found = {song.get("id"): song for song in songs}
+            for track_id in batch:
+                song = found.get(track_id)
+                if (
+                    not song
+                    or song.get("type") != "songs"
+                    or not (song.get("attributes") or {}).get("playParams")
+                ):
+                    raise unavailable_track()
 
     def fail_preflight(self, op: Operation, *, code: str, message: str) -> Operation:
         """Mark an operation failed before any write, unlocking the draft; save and return it."""
@@ -523,9 +535,13 @@ class Providers:
         # Spotify tracks from this session's recent album lookups were checked then. Checking
         # only the rest keeps a playlist of a few hundred tracks within Spotify's rate limit.
         unchecked = self.verified.unchecked(session["id"], payload["trackIds"])
+        service = session["data"]["service"]
         # Preflight is read-only, so any failure here is definitive and unlocks the draft.
         try:
-            await self.validate_tracks(session, unchecked)
+            if service == "spotify":
+                await self.validate_spotify_tracks(session, unchecked)
+            else:
+                await self.validate_apple_tracks(session, unchecked)
         except Problem as error:
             return self.fail_preflight(op, code=error.code, message=error.message)
         except asyncio.CancelledError:
@@ -533,7 +549,6 @@ class Providers:
             raise
         except Exception:
             return self.fail_preflight(op, code="provider_error", message=PREFLIGHT_FAILED)
-        service = session["data"]["service"]
         try:
             if service == "spotify":
                 result = await self.request(
