@@ -1553,3 +1553,25 @@ test('the playlist comes from the selected tab, and arrow keys switch tabs', asy
     await context.close();
   }
 });
+
+test('starting a new mix after a publish clears the songs and the playlist name', async () => {
+  const { page, context } = await fixturePage(async (route, path) => {
+    if (path !== '/api/playlists') return false;
+    await route.fulfill({ json: completedPublish(2) });
+
+    return true;
+  });
+
+  try {
+    await describe(page);
+    await page.getByRole('button', { name: 'Remove Missing song' }).click();
+    await page.getByLabel('Playlist name').fill('Rainy Sunday');
+    await page.getByRole('button', { name: 'Make my playlist' }).click();
+    await page.getByRole('button', { name: 'Start a new mix' }).click();
+    assert.equal(await page.getByLabel('Playlist name').inputValue(), 'My rediscovered favorites');
+    await page.getByText('Morning song').waitFor({ state: 'detached' });
+    assert.equal(await page.getByLabel('Describe your playlist').isEnabled(), true);
+  } finally {
+    await context.close();
+  }
+});
