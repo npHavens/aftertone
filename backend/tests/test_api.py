@@ -2070,7 +2070,8 @@ def test_track_search_returns_only_playable_songs(recognition):
     assert [track["id"] for track in response.json()["tracks"]] == ["playable"]
     assert searches[0]["q"] == "hey jude"
     assert searches[0]["type"] == "track"
-    assert searches[0]["market"] == "from_token"
+    # Spotify refuses a search with market=from_token under the app's scope.
+    assert "market" not in searches[0]
 
 
 def test_described_and_searched_songs_skip_the_publish_check(recognition):

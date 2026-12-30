@@ -371,12 +371,14 @@ class Providers:
         """
         service = session["data"]["service"]
         if service == "spotify":
-            # The user's market adds is_playable, matching what preflight checks.
+            # No market: Spotify answers a search with market=from_token with 403 "Insufficient
+            # client scope" under this app's playlist-modify-private scope. Search results for a
+            # user token still carry is_playable for the user's country, which preflight checks.
             result = await self.request(
                 session,
                 "GET",
                 "/search",
-                params={"q": q, "type": "track", "limit": limit, "market": "from_token"},
+                params={"q": q, "type": "track", "limit": limit},
                 timeout=timeout,
             )
             items = result.get("tracks", {}).get("items", [])
