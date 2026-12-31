@@ -2070,21 +2070,22 @@ def test_track_search_returns_only_playable_songs(recognition):
     assert [track["id"] for track in response.json()["tracks"]] == ["playable"]
     assert searches[0]["q"] == "hey jude"
     assert searches[0]["type"] == "track"
-    assert searches[0]["market"] == "from_token"
+    # Spotify refuses a search with market=from_token under the app's scope.
+    assert "market" not in searches[0]
 
 
-def test_described_and_searched_songs_skip_the_publish_check(recognition):
+def test_described_and_searched_songs_get_the_publish_check(recognition):
     client, model = recognition
     model.reply = '{"songs": [{"artist": "The Beatles", "title": "Hey Jude"}]}'
+    searches = []
     checked = []
 
     def upstream(request):
         if request.url.path == "/v1/search":
+            searches.append(request.url.params)
             items = [
                 spotify_track("jude", "The Beatles", "Hey Jude"),
                 spotify_track("other", "The Beatles", "Let It Be"),
-                # Search results without is_playable weren't checked for the user's market.
-                {**spotify_track("unknown", "The Beatles", "Yesterday"), "is_playable": None},
             ]
             return httpx.Response(200, json={"tracks": {"items": items}})
         if request.method == "GET":
@@ -2096,9 +2097,13 @@ def test_described_and_searched_songs_skip_the_publish_check(recognition):
     client.app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
     assert describe(client).json()["songs"][0]["track"]["id"] == "jude"
     assert client.get("/api/tracks/search", params={"q": "beatles"}).status_code == 200
-    operation = publish_tracks(client, ["jude", "other", "unknown"])
+    # Spotify refuses a search with market=from_token under the app's scope, and a search
+    # without one doesn't say which country is_playable reflects, so publishing checks again.
+    assert [params.get("market") for params in searches] == [None, None]
+    assert searches[0]["limit"] == "10"
+    operation = publish_tracks(client, ["jude", "other"])
     assert operation["status"] == "completed"
-    assert checked == ["unknown"]
+    assert sorted(checked) == ["jude", "other"]
 
 
 @pytest.mark.parametrize("q", ["", "   ", "x" * 301])
