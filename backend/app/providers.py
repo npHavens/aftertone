@@ -367,13 +367,16 @@ class Providers:
     ) -> list[ProviderTrack]:
         """Search the session's catalog and return the songs among the first limit results.
 
-        Only songs preflight would accept are returned, so a chosen song can always be published.
+        Songs the service marks as unplayable are left out. Publishing still checks each chosen
+        song, so one the service won't play for this user fails preflight before any write.
         """
         service = session["data"]["service"]
         if service == "spotify":
             # No market: Spotify answers a search with market=from_token with 403 "Insufficient
-            # client scope" under this app's playlist-modify-private scope. Search results for a
-            # user token still carry is_playable for the user's country, which preflight checks.
+            # client scope" under this app's playlist-modify-private scope. Results without a
+            # market still carry is_playable, but Spotify doesn't document which country it
+            # reflects, so unlike album tracks, searched songs aren't recorded as verified and
+            # publishing checks them with the user's market.
             result = await self.request(
                 session,
                 "GET",
@@ -392,10 +395,6 @@ class Providers:
             )
             items = result.get("results", {}).get("songs", {}).get("data", [])
         playable = [item for item in items if self.playable_track(item, service)]
-        if service == "spotify":
-            # The same check album lookups record, so preflight can skip these tracks too.
-            verified = [item["id"] for item in playable if item.get("is_playable") is True]
-            self.verified.remember(session["id"], verified)
         return [self.track_shape(item, service) for item in playable]
 
     async def find_track(
@@ -407,7 +406,9 @@ class Providers:
         cut off after timeout seconds.
         """
         query = artist + " " + title
-        for track in await self.search_tracks(session, query, limit=5, timeout=timeout):
+        # Spotify's largest page: its results aren't filtered by the user's market, so copies
+        # the user can't play may come before the one they can.
+        for track in await self.search_tracks(session, query, limit=10, timeout=timeout):
             if track_matches(artist, title, track["artist"], track["title"]):
                 return track
         return None
