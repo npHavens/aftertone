@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 from typing import Any, TypedDict
@@ -24,6 +25,8 @@ from .core import (
 )
 from .matching import recording_match
 
+logger = logging.getLogger(__name__)
+
 # Seconds a music service request may take, unless the caller sets a shorter limit.
 PROVIDER_TIMEOUT_SECONDS = 30
 # Spotify Development Mode has no batch track lookup, so preflight checks a few tracks at a time.
@@ -40,6 +43,9 @@ VERIFIED_TRACK_LIFETIME = 3600
 # browser token that lasts 30 days; a page left open longer needs a reload. Apple allows
 # developer tokens up to six months.
 APPLE_BROWSER_TOKEN_LIFETIME = 30 * 86400
+# The most characters of a provider's error message that are logged, so one odd response can't
+# flood the log.
+ERROR_DETAIL_LIMIT = 200
 UNCERTAIN_PUBLISH = (
     "Publishing may have partially succeeded. Check your music library before trying a new "
     "publish. This operation will not replay any writes."
@@ -95,6 +101,50 @@ def unavailable_track() -> Problem:
 def invalid_response() -> Problem:
     """Return the error for a music service response that isn't a JSON object."""
     return Problem("provider_error", "The music service returned an invalid response.", 502)
+
+
+def joined_text(*parts: object) -> str:
+    """Join the parts that are non-empty strings with ": ", skipping anything else."""
+    return ": ".join(part for part in parts if isinstance(part, str) and part)
+
+
+def provider_error_detail(response: httpx.Response) -> str:
+    """Return the provider's own message from an error response's JSON body, or "" if none.
+
+    Spotify's API answers {"error": {"status": 403, "message": "..."}}, its accounts service
+    {"error": "invalid_grant", "error_description": "..."}, and Apple Music
+    {"errors": [{"title": "...", "detail": "..."}]}. Never raises, whatever the body is, and
+    returns at most ERROR_DETAIL_LIMIT characters.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        # Not JSON, such as an HTML error page or an empty body.
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    error = body.get("error")
+    errors = body.get("errors")
+    if isinstance(error, dict):
+        detail = joined_text(error.get("message"))
+    elif isinstance(error, str):
+        detail = joined_text(error, body.get("error_description"))
+    elif isinstance(errors, list) and errors and isinstance(errors[0], dict):
+        # Apple can list several errors; the first says enough for the log.
+        detail = joined_text(errors[0].get("title"), errors[0].get("detail"))
+    else:
+        detail = ""
+    return detail[:ERROR_DETAIL_LIMIT]
+
+
+def endpoint(url: str) -> str:
+    """Return a request URL's host and the first two segments of its path, for the log.
+
+    The query string is dropped, and so is the rest of the path, where catalog and playlist IDs
+    go: "https://api.spotify.com/v1/tracks/abc" is "api.spotify.com/v1/tracks".
+    """
+    parts = urlparse(url)
+    return parts.netloc + "/".join(parts.path.split("/")[:3])
 
 
 def spotify_track_available(track: ProviderJSON, track_id: str) -> bool:
@@ -180,9 +230,25 @@ class Providers:
         try:
             response = await self.http.request(method, url, **kwargs)
         except httpx.HTTPError as error:
+            # The class, such as ReadTimeout or ConnectError, says what went wrong. Its message
+            # can repeat the URL.
+            logger.warning("%s %s got no response: %s", method, endpoint(url), type(error).__name__)
             raise Problem(
                 "upstream_unavailable", "The music service did not return a response.", 502, True
             ) from error
+        detail = ""
+        if response.status_code >= 400:
+            # Never the headers or body sent, which carry tokens.
+            detail = provider_error_detail(response)
+            retry_after = response.headers.get("Retry-After")
+            logger.warning(
+                "%s %s refused: %d%s%s",
+                method,
+                endpoint(url),
+                response.status_code,
+                f", retry after {retry_after} s" if retry_after else "",
+                f": {detail}" if detail else "",
+            )
         if response.status_code == 400 and url == "https://accounts.spotify.com/api/token":
             raise Problem(
                 "provider_authorization", "Spotify authorization expired. Reconnect Spotify.", 401
@@ -194,6 +260,10 @@ class Providers:
                 429,
                 True,
             )
+        if response.status_code == 403 and "scope" in detail.casefold():
+            # A scope is part of the app's request, not the user's access, so reconnecting
+            # can't fix it. It fails like any other refused request.
+            raise Problem("provider_rejected", "The music service refused this request.", 502)
         if response.status_code in (401, 403):
             raise Problem(
                 "provider_authorization",

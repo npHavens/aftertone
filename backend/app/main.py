@@ -10,6 +10,7 @@ import logging
 import re
 import secrets
 import time
+from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Annotated, Literal, TypedDict, TypeVar
@@ -211,6 +212,15 @@ def normalize_image(raw: bytes) -> bytes:
     except Exception as error:
         # Pillow raises many exception types for corrupt files; all mean the upload is unusable.
         raise Problem("invalid_upload", "This file is not a supported, readable image.") from error
+
+
+def failure_reason(result: BaseException) -> str:
+    """Return a short reason a song lookup failed, for the log: a Problem's code, or the error."""
+    if isinstance(result, Problem):
+        return result.code
+    if isinstance(result, TimeoutError):
+        return "time limit"
+    return type(result).__name__
 
 
 def playlist_and_misses(
@@ -725,6 +735,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         upcoming = iter(enumerate(proposals))
         checked: dict[int, DescribedSong] = {}
+        unchecked: Counter[str] = Counter()
         found_tracks: set[str] = set()
         failed = False
         abandoned = False
@@ -762,6 +773,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 track = checked[index]["track"]
                 if track is not None:
                     found_tracks.add(track["id"])
+                elif isinstance(result, BaseException):
+                    unchecked[failure_reason(result)] += 1
 
         # The workers share one iterator, so each finished lookup starts the next proposal and
         # a slow lookup never holds back the ones after it. With return_exceptions, gather waits
@@ -774,6 +787,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise result
         if abandoned:
             raise cancelled("description")
+        if unchecked:
+            # Each refused request is logged as it happens; this says what it cost the list.
+            logger.warning(
+                "Describe couldn't check %d of %d proposals: %s",
+                unchecked.total(),
+                len(proposals),
+                ", ".join(f"{count} {reason}" for reason, count in unchecked.most_common()),
+            )
         return playlist_and_misses(checked, size)
 
     @app.post("/api/describe", response_model=None)
