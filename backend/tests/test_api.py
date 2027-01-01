@@ -2202,7 +2202,95 @@ def test_a_rate_limited_lookup_is_unchecked_not_missing(recognition):
     assert track_ids(result["songs"]) == ["sunshine"]
 
 
-def test_songs_not_looked_up_within_the_time_limit_are_unchecked(recognition, monkeypatch):
+def test_a_rate_limit_is_logged_with_its_retry_time_and_message(recognition, caplog):
+    client, model = recognition
+    model.reply = numbered_songs(25)
+
+    def upstream(request):
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "30"},
+            json={"error": {"status": 429, "message": "API rate limit exceeded"}},
+        )
+
+    use_catalog(client, upstream)
+    result = describe(client).json()
+    assert {song["status"] for song in result["missed"]} == {"lookup_failed"}
+    assert (
+        "GET api.spotify.com/v1/search refused: 429, retry after 30 s: API rate limit exceeded"
+        in caplog.text
+    )
+    summary = caplog.text.split("Describe couldn't check 25 of 25 proposals: ")[1].splitlines()[0]
+    reasons = {}
+    for part in summary.split(", "):
+        count, reason = part.split(" ", 1)
+        reasons[reason] = int(count)
+    # Only the lookups already under way when the first 429 came back were sent; the log
+    # tells those apart from the ones that never reached Spotify.
+    assert reasons["rate_limited"] == caplog.text.count("refused: 429")
+    assert 1 <= reasons["rate_limited"] <= SONG_LOOKUPS
+    assert reasons["rate_limited"] + reasons["not sent after a rate limit"] == 25
+    # No token, and no search terms from the query string.
+    assert "SECRET_ACCESS" not in caplog.text
+    assert "Artist" not in caplog.text
+
+
+def test_a_lookup_with_no_response_is_logged_by_its_error(recognition, caplog):
+    client, model = recognition
+    model.reply = PROPOSALS
+
+    def upstream(request):
+        raise httpx.ConnectError("connection refused", request=request)
+
+    use_catalog(client, upstream)
+    result = describe(client).json()
+    assert [song["status"] for song in result["missed"]] == ["lookup_failed", "lookup_failed"]
+    assert "GET api.spotify.com/v1/search got no response: ConnectError" in caplog.text
+    assert "Describe couldn't check 2 of 2 proposals: 2 upstream_unavailable" in caplog.text
+
+
+def test_a_refused_lookup_asks_to_reconnect_and_logs_the_service_s_reason(recognition, caplog):
+    client, model = recognition
+    model.reply = PROPOSALS
+
+    def upstream(request):
+        return httpx.Response(
+            403, json={"error": {"status": 403, "message": "Insufficient client scope"}}
+        )
+
+    use_catalog(client, upstream)
+    response = describe(client)
+    assert response.status_code == 401
+    assert response.json()["code"] == "provider_authorization"
+    assert "GET api.spotify.com/v1/search refused: 403: Insufficient client scope" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("time_limit", "reason"),
+    [
+        # Less time was left than a lookup's own limit, so the time limit cut it short.
+        (5, "2 time limit"),
+        # The lookup had its full limit, so Spotify was too slow.
+        (105, "2 upstream_unavailable"),
+    ],
+)
+def test_a_lookup_that_times_out_is_counted_against_the_limit_that_set_its_timeout(
+    recognition, monkeypatch, caplog, time_limit, reason
+):
+    client, model = recognition
+    model.reply = PROPOSALS
+    monkeypatch.setattr("app.main.DESCRIBE_TIME_LIMIT_SECONDS", time_limit)
+
+    def upstream(request):
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    use_catalog(client, upstream)
+    result = describe(client).json()
+    assert [song["status"] for song in result["missed"]] == ["lookup_failed", "lookup_failed"]
+    assert f"Describe couldn't check 2 of 2 proposals: {reason}" in caplog.text
+
+
+def test_songs_not_looked_up_within_the_time_limit_are_unchecked(recognition, monkeypatch, caplog):
     client, model = recognition
     model.reply = PROPOSALS
     monkeypatch.setattr("app.main.DESCRIBE_TIME_LIMIT_SECONDS", 0)
@@ -2216,6 +2304,7 @@ def test_songs_not_looked_up_within_the_time_limit_are_unchecked(recognition, mo
     assert result["songs"] == []
     assert [song["status"] for song in result["missed"]] == ["lookup_failed", "lookup_failed"]
     assert lookups == []
+    assert "Describe couldn't check 2 of 2 proposals: 2 time limit" in caplog.text
 
 
 def test_song_lookups_have_their_own_short_timeout(recognition):

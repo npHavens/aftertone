@@ -10,11 +10,13 @@ import logging
 import re
 import secrets
 import time
+from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Annotated, Literal, TypedDict, TypeVar
 from urllib.parse import urlencode
 
+import httpx
 from fastapi import FastAPI, File, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -211,6 +213,15 @@ def normalize_image(raw: bytes) -> bytes:
     except Exception as error:
         # Pillow raises many exception types for corrupt files; all mean the upload is unusable.
         raise Problem("invalid_upload", "This file is not a supported, readable image.") from error
+
+
+def failure_reason(result: BaseException) -> str:
+    """Return a short reason a song lookup failed, for the log: a Problem's code, or the error."""
+    if isinstance(result, Problem):
+        return result.code
+    if isinstance(result, TimeoutError):
+        return "time limit"
+    return type(result).__name__
 
 
 def playlist_and_misses(
@@ -698,13 +709,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """
 
         async def look_up(song: SongProposal) -> ProviderTrack | None:
-            # A lookup that can't start before the time limit fails as a TimeoutError, which
-            # outcome() reports as lookup_failed.
+            # A lookup that can't start before the time limit, or that the time limit cuts
+            # short, fails as a TimeoutError, which outcome() reports as lookup_failed.
             remaining = started + DESCRIBE_TIME_LIMIT_SECONDS - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError
             timeout = min(SONG_LOOKUP_TIMEOUT_SECONDS, remaining)
-            return await providers.find_track(session, song.artist, song.title, timeout)
+            try:
+                return await providers.find_track(session, song.artist, song.title, timeout)
+            except Problem as problem:
+                # send() reports httpx's timeout as upstream_unavailable. When the time left,
+                # not the lookup's own limit, set that timeout, the time limit ran out.
+                if timeout < SONG_LOOKUP_TIMEOUT_SECONDS and isinstance(
+                    problem.__cause__, httpx.TimeoutException
+                ):
+                    raise TimeoutError from problem
+                raise
 
         def outcome(
             song: SongProposal, result: ProviderTrack | None | BaseException
@@ -725,17 +745,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         upcoming = iter(enumerate(proposals))
         checked: dict[int, DescribedSong] = {}
+        unchecked: Counter[str] = Counter()
         found_tracks: set[str] = set()
         failed = False
         abandoned = False
         rate_limit: Problem | None = None
 
         async def check(song: SongProposal) -> ProviderTrack | BaseException | None:
-            # Once the service has rate-limited a lookup, the rest aren't sent, so they don't
-            # extend the limit. They get the same Problem and are listed as not checked.
             nonlocal rate_limit
-            if rate_limit is not None:
-                return rate_limit
             try:
                 return await look_up(song)
             except Problem as problem:
@@ -753,7 +770,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if await request.is_disconnected():
                     abandoned = True
                     return
-                result = await check(song)
+                # Once the service has rate-limited a lookup, the rest aren't sent, so they
+                # don't extend the limit. They get the same Problem and are listed as not checked.
+                unsent = rate_limit is not None
+                result = rate_limit if unsent else await check(song)
                 try:
                     checked[index] = outcome(song, result)
                 except Exception:
@@ -762,6 +782,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 track = checked[index]["track"]
                 if track is not None:
                     found_tracks.add(track["id"])
+                elif unsent:
+                    unchecked["not sent after a rate limit"] += 1
+                elif isinstance(result, BaseException):
+                    unchecked[failure_reason(result)] += 1
 
         # The workers share one iterator, so each finished lookup starts the next proposal and
         # a slow lookup never holds back the ones after it. With return_exceptions, gather waits
@@ -774,6 +798,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise result
         if abandoned:
             raise cancelled("description")
+        if unchecked:
+            # Each refused request is logged as it happens; this says what it cost the list.
+            logger.warning(
+                "Describe couldn't check %d of %d proposals: %s",
+                unchecked.total(),
+                len(proposals),
+                ", ".join(f"{count} {reason}" for reason, count in unchecked.most_common()),
+            )
         return playlist_and_misses(checked, size)
 
     @app.post("/api/describe", response_model=None)
