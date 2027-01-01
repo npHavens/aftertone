@@ -85,10 +85,14 @@ export type DescribedSong = { proposal: { artist: string; title: string } } & (
 export type DescribedSize = 15 | 25 | 50;
 
 // Mirrors DescribeResult in backend/app/main.py: the first songs found, up to the size asked
-// for, and the checked suggestions that weren't found or couldn't be checked.
+// for, and the checked suggestions that weren't found or couldn't be checked. rateLimited is
+// true when the music service's rate limit stopped the lookups, and retryAfter is then how many
+// seconds it asked to wait, if it said.
 export interface DescribeResult {
   songs: DescribedSong[];
   missed: DescribedSong[];
+  rateLimited: boolean;
+  retryAfter: number | null;
 }
 
 // A described song in the playlist being reviewed. The user can find a track or remove it.

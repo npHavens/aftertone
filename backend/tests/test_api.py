@@ -1901,7 +1901,12 @@ def test_gemini_proposes_more_songs_than_the_playlist_holds(recognition):
     model.reply = '{"songs": []}'
     for size, proposals in [(None, 25), (15, 25), (25, 40), (50, 75)]:
         body = {} if size is None else {"size": size}
-        assert describe(client, **body).json() == {"songs": [], "missed": []}
+        assert describe(client, **body).json() == {
+            "songs": [],
+            "missed": [],
+            "rateLimited": False,
+            "retryAfter": None,
+        }
         [prompt] = model.calls[-1]["contents"]
         assert prompt.startswith(f"Propose {proposals} existing")
 
@@ -1972,9 +1977,10 @@ def test_no_lookup_starts_after_an_authorization_failure(recognition):
     assert len(searched) <= SONG_LOOKUPS
 
 
-def test_a_rate_limit_stops_the_remaining_lookups(recognition):
+def test_a_rate_limit_after_the_last_pause_stops_the_remaining_lookups(recognition, monkeypatch):
     client, model = recognition
     model.reply = numbered_songs(25)
+    monkeypatch.setattr("app.main.RATE_LIMIT_PAUSES", ())
     upstream, searched, _ = numbered_catalog(delay=0.01, statuses={0: 429})
     use_catalog(client, upstream)
     result = describe(client).json()
@@ -1984,6 +1990,93 @@ def test_a_rate_limit_stops_the_remaining_lookups(recognition):
     missed = [int(song["proposal"]["title"].split()[1]) for song in result["missed"]]
     assert missed == [n for n in range(25) if n == 0 or n not in searched]
     assert {song["status"] for song in result["missed"]} == {"lookup_failed"}
+    # Apple Music's rate limits don't say how long to wait.
+    assert result["rateLimited"] is True
+    assert result["retryAfter"] is None
+
+
+def refusing_first(count, headers=None, delay=0.01):
+    """Answer the first count searches with 429 and headers, then like numbered_catalog()."""
+    upstream, searched, _ = numbered_catalog(delay=delay)
+    refused = []
+
+    async def first_refused(request):
+        if len(refused) < count:
+            refused.append(request)
+            await asyncio.sleep(delay)
+            return httpx.Response(429, headers=headers or {})
+        return await upstream(request)
+
+    return first_refused, searched, refused
+
+
+def test_a_rate_limit_that_doesn_t_say_how_long_is_waited_out(recognition, monkeypatch):
+    client, model = recognition
+    model.reply = numbered_songs(25)
+    monkeypatch.setattr("app.main.RATE_LIMIT_PAUSES", (0.05, 0.05))
+    # The first SONG_LOOKUPS searches are refused together, as a burst is: one pause covers
+    # them all, and each refused song is looked up again after it.
+    upstream, searched, refused = refusing_first(SONG_LOOKUPS)
+    use_catalog(client, upstream)
+    started = time.monotonic()
+    result = describe(client).json()
+    assert time.monotonic() - started >= 0.05
+    assert len(refused) == SONG_LOOKUPS
+    assert track_ids(result["songs"]) == ["id" + str(n) for n in range(15)]
+    assert result["missed"] == []
+    assert result["rateLimited"] is False
+
+
+def test_each_new_rate_limit_takes_the_next_pause_until_none_are_left(recognition, monkeypatch):
+    client, model = recognition
+    model.reply = numbered_songs(25)
+    monkeypatch.setattr("app.main.RATE_LIMIT_PAUSES", (0.02, 0.02))
+    # Every search is refused, so after two pauses the third rate limit stops the lookups.
+    upstream, searched, refused = refusing_first(1000)
+    use_catalog(client, upstream)
+    result = describe(client).json()
+    assert result["songs"] == []
+    assert result["rateLimited"] is True
+    # Three bursts of at most SONG_LOOKUPS searches: the first, and one after each pause.
+    assert SONG_LOOKUPS < len(refused) <= 3 * SONG_LOOKUPS
+
+
+def test_a_rate_limit_that_asks_for_a_short_wait_gets_it(recognition, monkeypatch):
+    client, model = recognition
+    model.reply = numbered_songs(25)
+    # The service's own wait is used instead of RATE_LIMIT_PAUSES.
+    monkeypatch.setattr("app.main.RATE_LIMIT_PAUSES", ())
+    upstream, searched, refused = refusing_first(1, headers={"Retry-After": "0"})
+    use_catalog(client, upstream)
+    result = describe(client).json()
+    assert track_ids(result["songs"]) == ["id" + str(n) for n in range(15)]
+    assert result["rateLimited"] is False
+
+
+def test_a_rate_limit_that_asks_for_hours_stops_at_once_and_says_so(recognition):
+    client, model = recognition
+    model.reply = numbered_songs(25)
+    upstream, searched, refused = refusing_first(1000, headers={"Retry-After": "15005"})
+    use_catalog(client, upstream)
+    started = time.monotonic()
+    result = describe(client).json()
+    assert time.monotonic() - started < 5
+    assert len(refused) <= SONG_LOOKUPS
+    assert result["rateLimited"] is True
+    assert result["retryAfter"] == 15005
+
+
+def test_a_pause_that_would_outlast_the_time_limit_stops_the_lookups(recognition, monkeypatch):
+    client, model = recognition
+    model.reply = numbered_songs(25)
+    monkeypatch.setattr("app.main.DESCRIBE_TIME_LIMIT_SECONDS", 2)
+    monkeypatch.setattr("app.main.RATE_LIMIT_PAUSES", (5,))
+    upstream, searched, refused = refusing_first(1000)
+    use_catalog(client, upstream)
+    started = time.monotonic()
+    result = describe(client).json()
+    assert time.monotonic() - started < 2
+    assert result["rateLimited"] is True
 
 
 def test_leaving_during_the_lookups_stops_new_ones(recognition, monkeypatch):
@@ -2184,9 +2277,10 @@ def test_only_the_proposed_artist_s_live_recording_counts(recognition, artist, t
     assert [song["status"] for song in result["missed"]] == ["not_found"]
 
 
-def test_a_rate_limited_lookup_is_unchecked_not_missing(recognition):
+def test_a_rate_limited_lookup_is_unchecked_not_missing(recognition, monkeypatch):
     client, model = recognition
     model.reply = PROPOSALS
+    monkeypatch.setattr("app.main.RATE_LIMIT_PAUSES", ())
 
     async def upstream(request):
         if "Hey Jude" in request.url.params["q"]:
@@ -2209,7 +2303,7 @@ def test_a_rate_limit_is_logged_with_its_retry_time_and_message(recognition, cap
     def upstream(request):
         return httpx.Response(
             429,
-            headers={"Retry-After": "30"},
+            headers={"Retry-After": "3600"},
             json={"error": {"status": 429, "message": "API rate limit exceeded"}},
         )
 
@@ -2217,7 +2311,7 @@ def test_a_rate_limit_is_logged_with_its_retry_time_and_message(recognition, cap
     result = describe(client).json()
     assert {song["status"] for song in result["missed"]} == {"lookup_failed"}
     assert (
-        "GET api.spotify.com/v1/search refused: 429, retry after 30 s: API rate limit exceeded"
+        "GET api.spotify.com/v1/search refused: 429, retry after 3600 s: API rate limit exceeded"
         in caplog.text
     )
     summary = caplog.text.split("Describe couldn't check 25 of 25 proposals: ")[1].splitlines()[0]

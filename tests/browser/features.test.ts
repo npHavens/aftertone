@@ -61,6 +61,8 @@ function describedSongs() {
         track: null,
       },
     ],
+    rateLimited: false,
+    retryAfter: null,
   };
 }
 
@@ -1442,6 +1444,8 @@ test('a suggestion the catalog could not check says so and can be searched for',
               track: null,
             },
           ],
+          rateLimited: false,
+          retryAfter: null,
         },
       });
 
@@ -1481,10 +1485,44 @@ test('a suggestion the catalog could not check says so and can be searched for',
   }
 });
 
+test('a rate limit that stopped the lookups says how long the service asked to wait', async () => {
+  const { page, context } = await fixturePage(async (route, path) => {
+    if (path !== '/api/describe') return false;
+
+    const unchecked = {
+      proposal: { artist: 'Lost artist', title: 'Unchecked song' },
+      status: 'lookup_failed',
+      track: null,
+    };
+
+    await route.fulfill({
+      json: { ...describedSongs(), missed: [unchecked], rateLimited: true, retryAfter: 15005 },
+    });
+
+    return true;
+  });
+
+  try {
+    await describe(page);
+
+    await page
+      .getByText(
+        'Found 2 of the 15 songs you asked for. Spotify asked Aftertone to slow down, so the ' +
+          'rest couldn’t be checked. Try again in about 4 hours.',
+      )
+      .waitFor();
+
+    await showMissed(page);
+    await page.getByText('Couldn’t check Spotify right now').waitFor();
+  } finally {
+    await context.close();
+  }
+});
+
 test('a description whose suggestions all missed is still a review to finish', async () => {
   const { page, context } = await connectionPage(async (route, path) => {
     if (path !== '/api/describe') return false;
-    await route.fulfill({ json: { songs: [], missed: describedSongs().missed } });
+    await route.fulfill({ json: { ...describedSongs(), songs: [] } });
 
     return true;
   }, 'spotify');

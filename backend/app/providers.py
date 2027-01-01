@@ -6,6 +6,8 @@ import asyncio
 import logging
 import re
 import time
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, TypedDict
 from urllib.parse import urlparse
 
@@ -155,6 +157,26 @@ def provider_error_detail(response: httpx.Response) -> str:
     return CONTROL_CHARACTERS.sub(" ", detail).strip()[:ERROR_DETAIL_LIMIT]
 
 
+def retry_after_seconds(value: str, now: datetime) -> float | None:
+    """Return how many seconds a Retry-After header asks to wait, or None if it doesn't say.
+
+    The header is either a number of seconds, such as "30", or an HTTP date, such as
+    "Wed, 21 Oct 2026 07:28:00 GMT", counted from now. A date already past is 0 seconds. An
+    empty or unreadable value is None. Never raises.
+    """
+    if value.isdigit():
+        return float(value)
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    # A date written with "-0000" parses without a time zone, though RFC 5322 means UTC by it.
+    # Subtracting one from the time-zone-aware now would raise TypeError.
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return max(0.0, (when - now).total_seconds())
+
+
 def endpoint(url: str) -> str:
     """Return a request URL's host and path for the log, without the query or its own values.
 
@@ -285,12 +307,16 @@ class Providers:
                 "provider_authorization", "Spotify authorization expired. Reconnect Spotify.", 401
             )
         if response.status_code == 429:
-            raise Problem(
+            problem = Problem(
                 "rate_limited",
                 "The music service rate limit was reached. Try again later.",
                 429,
                 True,
             )
+            problem.retry_after = retry_after_seconds(
+                response.headers.get("Retry-After", ""), datetime.now(UTC)
+            )
+            raise problem
         if response.status_code in (401, 403):
             raise Problem(
                 "provider_authorization",
