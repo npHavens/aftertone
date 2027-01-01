@@ -46,6 +46,24 @@ APPLE_BROWSER_TOKEN_LIFETIME = 30 * 86400
 # The most characters of a provider's error message that are logged, so one odd response can't
 # flood the log.
 ERROR_DETAIL_LIMIT = 200
+# The fixed words in the paths the adapters call. Any other path segment, such as a catalog or
+# playlist ID or Apple's storefront, is logged as "*".
+PATH_WORDS = {
+    "albums",
+    "api",
+    "catalog",
+    "items",
+    "library",
+    "me",
+    "playlists",
+    "search",
+    "songs",
+    "token",
+    "tracks",
+    "v1",
+}
+# Newlines and other control characters, which a provider's message could use to fake log lines.
+CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]+")
 UNCERTAIN_PUBLISH = (
     "Publishing may have partially succeeded. Check your music library before trying a new "
     "publish. This operation will not replay any writes."
@@ -134,17 +152,41 @@ def provider_error_detail(response: httpx.Response) -> str:
         detail = joined_text(errors[0].get("title"), errors[0].get("detail"))
     else:
         detail = ""
-    return detail[:ERROR_DETAIL_LIMIT]
+    return CONTROL_CHARACTERS.sub(" ", detail).strip()[:ERROR_DETAIL_LIMIT]
 
 
 def endpoint(url: str) -> str:
-    """Return a request URL's host and the first two segments of its path, for the log.
+    """Return a request URL's host and path for the log, without the query or its own values.
 
-    The query string is dropped, and so is the rest of the path, where catalog and playlist IDs
-    go: "https://api.spotify.com/v1/tracks/abc" is "api.spotify.com/v1/tracks".
+    Path segments that aren't in PATH_WORDS become "*", so
+    "https://api.music.apple.com/v1/catalog/us/search?term=x" is
+    "api.music.apple.com/v1/catalog/*/search".
     """
     parts = urlparse(url)
-    return parts.netloc + "/".join(parts.path.split("/")[:3])
+    path = "/".join(
+        segment if not segment or segment in PATH_WORDS else "*"
+        for segment in parts.path.split("/")
+    )
+    return parts.netloc + path
+
+
+def log_refusal(method: str, url: str, response: httpx.Response) -> None:
+    """Log a music service's error response: what was asked, its status and its message.
+
+    Never the headers or body sent, which carry tokens. Retry-After is the one response header
+    logged: it only says how long to wait, in seconds or as a date.
+    """
+    retry_after = response.headers.get("Retry-After", "")
+    unit = " s" if retry_after.isdigit() else ""
+    detail = provider_error_detail(response)
+    logger.warning(
+        "%s %s refused: %d%s%s",
+        method,
+        endpoint(url),
+        response.status_code,
+        f", retry after {retry_after}{unit}" if retry_after else "",
+        f": {detail}" if detail else "",
+    )
 
 
 def spotify_track_available(track: ProviderJSON, track_id: str) -> bool:
@@ -236,19 +278,8 @@ class Providers:
             raise Problem(
                 "upstream_unavailable", "The music service did not return a response.", 502, True
             ) from error
-        detail = ""
         if response.status_code >= 400:
-            # Never the headers or body sent, which carry tokens.
-            detail = provider_error_detail(response)
-            retry_after = response.headers.get("Retry-After")
-            logger.warning(
-                "%s %s refused: %d%s%s",
-                method,
-                endpoint(url),
-                response.status_code,
-                f", retry after {retry_after} s" if retry_after else "",
-                f": {detail}" if detail else "",
-            )
+            log_refusal(method, url, response)
         if response.status_code == 400 and url == "https://accounts.spotify.com/api/token":
             raise Problem(
                 "provider_authorization", "Spotify authorization expired. Reconnect Spotify.", 401
@@ -260,10 +291,6 @@ class Providers:
                 429,
                 True,
             )
-        if response.status_code == 403 and "scope" in detail.casefold():
-            # A scope is part of the app's request, not the user's access, so reconnecting
-            # can't fix it. It fails like any other refused request.
-            raise Problem("provider_rejected", "The music service refused this request.", 502)
         if response.status_code in (401, 403):
             raise Problem(
                 "provider_authorization",

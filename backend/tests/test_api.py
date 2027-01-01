@@ -2220,7 +2220,16 @@ def test_a_rate_limit_is_logged_with_its_retry_time_and_message(recognition, cap
         "GET api.spotify.com/v1/search refused: 429, retry after 30 s: API rate limit exceeded"
         in caplog.text
     )
-    assert "Describe couldn't check 25 of 25 proposals: 25 rate_limited" in caplog.text
+    summary = caplog.text.split("Describe couldn't check 25 of 25 proposals: ")[1].splitlines()[0]
+    reasons = {}
+    for part in summary.split(", "):
+        count, reason = part.split(" ", 1)
+        reasons[reason] = int(count)
+    # Only the lookups already under way when the first 429 came back were sent; the log
+    # tells those apart from the ones that never reached Spotify.
+    assert reasons["rate_limited"] == caplog.text.count("refused: 429")
+    assert 1 <= reasons["rate_limited"] <= SONG_LOOKUPS
+    assert reasons["rate_limited"] + reasons["not sent after a rate limit"] == 25
     # No token, and no search terms from the query string.
     assert "SECRET_ACCESS" not in caplog.text
     assert "Artist" not in caplog.text
@@ -2240,7 +2249,7 @@ def test_a_lookup_with_no_response_is_logged_by_its_error(recognition, caplog):
     assert "Describe couldn't check 2 of 2 proposals: 2 upstream_unavailable" in caplog.text
 
 
-def test_a_missing_scope_leaves_songs_unchecked_instead_of_asking_to_reconnect(recognition, caplog):
+def test_a_refused_lookup_asks_to_reconnect_and_logs_the_service_s_reason(recognition, caplog):
     client, model = recognition
     model.reply = PROPOSALS
 
@@ -2251,21 +2260,34 @@ def test_a_missing_scope_leaves_songs_unchecked_instead_of_asking_to_reconnect(r
 
     use_catalog(client, upstream)
     response = describe(client)
-    assert response.status_code == 200
-    assert [song["status"] for song in response.json()["missed"]] == ["lookup_failed"] * 2
-    assert "refused: 403: Insufficient client scope" in caplog.text
-    assert "2 provider_rejected" in caplog.text
-
-
-def test_other_refusals_still_ask_to_reconnect(recognition):
-    client, model = recognition
-    model.reply = PROPOSALS
-    use_catalog(
-        client, lambda request: httpx.Response(403, json={"error": {"message": "Forbidden"}})
-    )
-    response = describe(client)
     assert response.status_code == 401
     assert response.json()["code"] == "provider_authorization"
+    assert "GET api.spotify.com/v1/search refused: 403: Insufficient client scope" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("time_limit", "reason"),
+    [
+        # Less time was left than a lookup's own limit, so the time limit cut it short.
+        (5, "2 time limit"),
+        # The lookup had its full limit, so Spotify was too slow.
+        (105, "2 upstream_unavailable"),
+    ],
+)
+def test_a_lookup_that_times_out_is_counted_against_the_limit_that_set_its_timeout(
+    recognition, monkeypatch, caplog, time_limit, reason
+):
+    client, model = recognition
+    model.reply = PROPOSALS
+    monkeypatch.setattr("app.main.DESCRIBE_TIME_LIMIT_SECONDS", time_limit)
+
+    def upstream(request):
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    use_catalog(client, upstream)
+    result = describe(client).json()
+    assert [song["status"] for song in result["missed"]] == ["lookup_failed", "lookup_failed"]
+    assert f"Describe couldn't check 2 of 2 proposals: {reason}" in caplog.text
 
 
 def test_songs_not_looked_up_within_the_time_limit_are_unchecked(recognition, monkeypatch, caplog):

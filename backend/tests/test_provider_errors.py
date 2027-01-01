@@ -1,7 +1,9 @@
+import logging
+
 import httpx
 import pytest
 
-from app.providers import ERROR_DETAIL_LIMIT, endpoint, provider_error_detail
+from app.providers import ERROR_DETAIL_LIMIT, endpoint, log_refusal, provider_error_detail
 
 
 @pytest.mark.parametrize(
@@ -59,15 +61,66 @@ def test_a_long_message_is_cut_short():
     assert provider_error_detail(response) == "x" * ERROR_DETAIL_LIMIT
 
 
+def test_a_message_can_t_start_a_new_log_line():
+    message = "Bad request\r\nGET api.spotify.com/v1/me refused: 401\t"
+    response = httpx.Response(400, json={"error": {"status": 400, "message": message}})
+    assert provider_error_detail(response) == "Bad request GET api.spotify.com/v1/me refused: 401"
+
+
+SEARCH = "https://api.spotify.com/v1/search?q=x"
+
+
+@pytest.mark.parametrize(
+    ("response", "logged"),
+    [
+        (httpx.Response(429), "GET api.spotify.com/v1/search refused: 429"),
+        (
+            httpx.Response(429, headers={"Retry-After": "30"}),
+            "GET api.spotify.com/v1/search refused: 429, retry after 30 s",
+        ),
+        # Retry-After can also be a date, which takes no unit.
+        (
+            httpx.Response(503, headers={"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}),
+            "GET api.spotify.com/v1/search refused: 503, retry after Wed, 21 Oct 2026 07:28:00 GMT",
+        ),
+        (
+            httpx.Response(404, json={"error": {"status": 404, "message": "Not found"}}),
+            "GET api.spotify.com/v1/search refused: 404: Not found",
+        ),
+    ],
+)
+def test_a_refusal_is_logged_with_its_status_and_what_the_service_said(caplog, response, logged):
+    with caplog.at_level(logging.WARNING, logger="app.providers"):
+        log_refusal("GET", SEARCH, response)
+    assert [record.getMessage() for record in caplog.records] == [logged]
+
+
 @pytest.mark.parametrize(
     ("url", "logged"),
     [
         ("https://api.spotify.com/v1/search?q=Toto+Africa&type=track", "api.spotify.com/v1/search"),
-        ("https://api.spotify.com/v1/tracks/abc123?market=from_token", "api.spotify.com/v1/tracks"),
+        (
+            "https://api.spotify.com/v1/tracks/abc123?market=from_token",
+            "api.spotify.com/v1/tracks/*",
+        ),
+        (
+            "https://api.spotify.com/v1/albums/abc123/tracks?offset=50",
+            "api.spotify.com/v1/albums/*/tracks",
+        ),
+        ("https://api.spotify.com/v1/playlists/p1/items", "api.spotify.com/v1/playlists/*/items"),
         ("https://accounts.spotify.com/api/token", "accounts.spotify.com/api/token"),
+        # Apple's storefront comes before the resource, which still tells its calls apart.
         (
             "https://api.music.apple.com/v1/catalog/us/search?term=x",
-            "api.music.apple.com/v1/catalog",
+            "api.music.apple.com/v1/catalog/*/search",
+        ),
+        (
+            "https://api.music.apple.com/v1/catalog/gb/songs?ids=1,2",
+            "api.music.apple.com/v1/catalog/*/songs",
+        ),
+        (
+            "https://api.music.apple.com/v1/me/library/playlists/p.abc/tracks",
+            "api.music.apple.com/v1/me/library/playlists/*/tracks",
         ),
     ],
 )
