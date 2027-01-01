@@ -22,7 +22,7 @@ from .core import (
     Store,
     VerifiedTracks,
 )
-from .matching import track_matches
+from .matching import recording_match
 
 # Seconds a music service request may take, unless the caller sets a shorter limit.
 PROVIDER_TIMEOUT_SECONDS = 30
@@ -402,16 +402,22 @@ class Providers:
     ) -> ProviderTrack | None:
         """Return the first catalog song that is this artist's song with this title, if any.
 
-        A search result that is a different song is never returned in its place. The search is
-        cut off after timeout seconds.
+        A search result that is a different song is never returned in its place. A live
+        recording of the song is returned only when no result is the song itself, because for
+        many covers it's the only recording the catalog has. The search is cut off after timeout
+        seconds.
         """
         query = artist + " " + title
+        live: ProviderTrack | None = None
         # Spotify's largest page: its results aren't filtered by the user's market, so copies
         # the user can't play may come before the one they can.
         for track in await self.search_tracks(session, query, limit=10, timeout=timeout):
-            if track_matches(artist, title, track["artist"], track["title"]):
+            match = recording_match(artist, title, track["artist"], track["title"])
+            if match == "same":
                 return track
-        return None
+            if match == "live" and live is None:
+                live = track
+        return live
 
     async def album(self, session: Session, album_id: str) -> ProviderAlbum:
         """Return an album with its playable tracks, reading at most 100 pages of tracks."""
