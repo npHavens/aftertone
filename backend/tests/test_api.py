@@ -2102,6 +2102,70 @@ def test_a_failed_lookup_leaves_only_that_song_unresolved(recognition):
     assert track_ids(result["songs"]) == ["sunshine"]
 
 
+AFRICA = '{"songs": [{"artist": "Toto", "title": "Africa"}]}'
+
+
+def search_results(*tracks):
+    """Answer every song search with these Spotify tracks, in this order."""
+
+    def upstream(request):
+        return httpx.Response(200, json={"tracks": {"items": list(tracks)}})
+
+    return upstream
+
+
+@pytest.mark.parametrize(
+    "title", ["Africa - Live", "Africa (Live at Wembley)", "Africa (Live) - 2009 Remaster"]
+)
+def test_a_live_recording_is_found_when_the_catalog_has_no_other(recognition, title):
+    client, model = recognition
+    model.reply = AFRICA
+    use_catalog(client, search_results(spotify_track("live", "Toto", title)))
+    result = describe(client).json()
+    assert track_ids(result["songs"]) == ["live"]
+    assert result["missed"] == []
+
+
+def test_the_studio_recording_is_chosen_over_a_live_one(recognition):
+    client, model = recognition
+    model.reply = AFRICA
+    live = spotify_track("live", "Toto", "Africa - Live")
+    studio = spotify_track("studio", "Toto", "Africa")
+    use_catalog(client, search_results(live, studio))
+    assert track_ids(describe(client).json()["songs"]) == ["studio"]
+
+
+def test_a_proposed_live_recording_is_chosen_over_the_studio_one(recognition):
+    client, model = recognition
+    model.reply = '{"songs": [{"artist": "Toto", "title": "Africa - Live"}]}'
+    studio = spotify_track("studio", "Toto", "Africa")
+    live = spotify_track("live", "Toto", "Africa - Live")
+    use_catalog(client, search_results(studio, live))
+    assert track_ids(describe(client).json()["songs"]) == ["live"]
+
+
+@pytest.mark.parametrize(
+    ("artist", "title"),
+    [
+        # Another artist's live recording is a cover, not the proposed song.
+        ("Karaoke Hits Band", "Africa - Live"),
+        # Other recordings still don't count.
+        ("Toto", "Africa - Demo"),
+        ("Toto", "Africa (Acoustic)"),
+        ("Toto", "Africa - Instrumental"),
+        # A live recording of a different song.
+        ("Toto", "Rosanna - Live"),
+    ],
+)
+def test_only_the_proposed_artist_s_live_recording_counts(recognition, artist, title):
+    client, model = recognition
+    model.reply = AFRICA
+    use_catalog(client, search_results(spotify_track("other", artist, title)))
+    result = describe(client).json()
+    assert result["songs"] == []
+    assert [song["status"] for song in result["missed"]] == ["not_found"]
+
+
 def test_a_rate_limited_lookup_is_unchecked_not_missing(recognition):
     client, model = recognition
     model.reply = PROPOSALS

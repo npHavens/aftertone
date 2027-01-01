@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from typing import Literal
 
 # Where one artist's name ends and the next begins in a catalog credit. Spotify tracks list
 # artists joined with ", " (see Providers.track_shape), and Apple Music credits collaborations as
@@ -13,13 +14,19 @@ FEATURING = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\s+", re.IGNORECASE)
 # A note a catalog appends to a title, after " - " or in trailing brackets.
 TITLE_NOTE = re.compile(r"\s+-\s+([^()\[\]]+)$|\s*[(\[]([^()\[\]]*)[)\]]$")
 # Notes that describe a release or credit rather than a different recording: remasters, years,
-# mono or stereo, single or album versions, radio edits and featured artists. Anything else,
-# such as Live, Demo, Instrumental, Acoustic, Remix or "Parts 6-9", stays part of the title.
+# mono or stereo, single or album versions, radio edits and featured artists. Live notes are
+# LIVE_NOTE's; anything else, such as Demo, Instrumental, Acoustic, Remix or "Parts 6-9", stays
+# part of the title.
 RELEASE_NOTE = re.compile(
     r"(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?(?:\s+version)?|\d{4}"
     r"|(?:mono|stereo)(?:\s+version)?|(?:single|album|radio)\s+version|radio\s+edit"
     r"|(?:feat\.?|ft\.?|featuring|with)\s+.+",
     re.IGNORECASE,
+)
+# A note that marks a live recording: "Live", "Live Version", "Live 1991", or where it was
+# recorded, such as "Live at Wembley". "Live Demo" or "Live Acoustic" is another kind of recording.
+LIVE_NOTE = re.compile(
+    r"live(?:\s+(?:version|recording)|\s+\d{4}\b.*|\s+(?:at|from|in|on)\s+.+)?", re.IGNORECASE
 )
 
 
@@ -38,30 +45,41 @@ def names(credit: str, separator: re.Pattern[str]) -> set[str]:
     return found
 
 
-def base_title(title: str) -> str:
-    """Return the normalized title without the release notes catalogs append to it."""
+def title_parts(title: str) -> tuple[str, bool]:
+    """Return the normalized title without its release notes and Live note, and if it had one.
+
+    "Africa (Live) - 2009 Remaster" is ("africa", True). Notes are read from the end, so the
+    first one that is neither stops the reading and stays part of the title.
+    """
     title = title.strip()
+    live = False
     while note := TITLE_NOTE.search(title):
         text = (note.group(1) or note.group(2) or "").strip()
-        if not RELEASE_NOTE.fullmatch(text):
+        if not live and LIVE_NOTE.fullmatch(text):
+            live = True
+        elif not RELEASE_NOTE.fullmatch(text):
             break
         title = title[: note.start()].rstrip()
-    return normalize(title)
+    return normalize(title), live
 
 
-def track_matches(
+def recording_match(
     proposed_artist: str, proposed_title: str, track_artist: str, track_title: str
-) -> bool:
-    """Return whether a catalog track is the proposed song.
+) -> Literal["same", "live"] | None:
+    """Return how a catalog track matches the proposed song: as it, as a live recording, or not.
 
-    The catalog's top search result is often a different song, a cover, a live take or a karaoke
-    version, and putting it in the playlist instead would be a silent substitution. So the titles
-    must be the same apart from release notes, such as " - Remastered 2009" or "(feat. ...)", and
-    one artist must appear in both credits. Case, accents, punctuation and "&" versus "and" don't
-    count as differences.
+    The catalog's top search result is often a different song, a cover or a karaoke version, and
+    putting it in the playlist instead would be a silent substitution. So the titles must be the
+    same apart from release notes, such as " - Remastered 2009" or "(feat. ...)", and one artist
+    must appear in both credits. Case, accents, punctuation and "&" versus "and" don't count as
+    differences. A track marked Live is "live" when the proposal isn't; the caller takes it only
+    when no track is "same". A proposal marked Live never matches a track that isn't.
     """
-    title = base_title(proposed_title)
-    if not title or title != base_title(track_title):
-        return False
+    title, live = title_parts(proposed_title)
+    track_title, track_live = title_parts(track_title)
+    if not title or title != track_title or (live and not track_live):
+        return None
     proposed = names(proposed_artist, FEATURING)
-    return not proposed.isdisjoint(names(track_artist, ARTIST_SEPARATOR))
+    if proposed.isdisjoint(names(track_artist, ARTIST_SEPARATOR)):
+        return None
+    return "same" if live == track_live else "live"

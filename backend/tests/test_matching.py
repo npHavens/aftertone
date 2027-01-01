@@ -1,6 +1,6 @@
 import pytest
 
-from app.matching import track_matches
+from app.matching import recording_match
 
 
 @pytest.mark.parametrize(
@@ -63,7 +63,45 @@ from app.matching import track_matches
     ],
 )
 def test_the_same_song_matches(proposal, track):
-    assert track_matches(*proposal, *track) is True
+    assert recording_match(*proposal, *track) == "same"
+
+
+@pytest.mark.parametrize(
+    ("proposal", "track"),
+    [
+        (("Toto", "Africa"), ("Toto", "Africa - Live")),
+        (("Toto", "Africa"), ("Toto", "Africa (Live at Wembley)")),
+        (("Toto", "Africa"), ("Toto", "Africa - Live 1991")),
+        (("Toto", "Africa"), ("Toto", "Africa - Live in Tokyo, 1980")),
+        (("Toto", "Africa"), ("Toto", "Africa (Live Version)")),
+        # Release notes around the Live note don't matter.
+        (("Toto", "Africa"), ("Toto", "Africa (Live) - 2009 Remaster")),
+        (("Toto", "Africa (Remastered)"), ("Toto", "Africa - Live")),
+    ],
+)
+def test_a_live_recording_of_the_song_is_a_live_match(proposal, track):
+    assert recording_match(*proposal, *track) == "live"
+
+
+@pytest.mark.parametrize(
+    ("proposal", "track"),
+    [
+        (("Toto", "Africa - Live"), ("Toto", "Africa - Live")),
+        # Any live recording answers a proposal for one.
+        (("Toto", "Africa (Live)"), ("Toto", "Africa - Live at Wembley")),
+    ],
+)
+def test_a_proposed_live_recording_matches_a_live_track(proposal, track):
+    assert recording_match(*proposal, *track) == "same"
+
+
+def test_a_proposed_live_recording_doesnt_match_the_studio_one():
+    assert recording_match("Toto", "Africa - Live", "Toto", "Africa") is None
+
+
+def test_a_title_that_starts_with_live_is_not_a_live_note():
+    assert recording_match("Oasis", "Live Forever", "Oasis", "Live Forever") == "same"
+    assert recording_match("Oasis", "Forever", "Oasis", "Live Forever") is None
 
 
 @pytest.mark.parametrize(
@@ -81,14 +119,16 @@ def test_the_same_song_matches(proposal, track):
         (("Queen", "Under Pressure"), ("Queensryche", "Under Pressure")),
         # Part of a group's name, which only a catalog credit is split into.
         (("Earth, Wind & Fire", "September"), ("Fire", "September")),
-        # A different recording of the song, marked in the title.
-        (("Toto", "Africa"), ("Toto", "Africa - Live")),
-        (("Toto", "Africa"), ("Toto", "Africa (Live at Wembley)")),
+        # A different recording of the song, marked in the title. Live is matched as "live".
         (("Toto", "Africa"), ("Toto", "Africa - Demo")),
+        (("Toto", "Africa"), ("Toto", "Africa (Live Demo)")),
+        (("Toto", "Africa"), ("Toto", "Africa - Live Acoustic")),
         (("Toto", "Africa"), ("Toto", "Africa (Instrumental)")),
         (("Toto", "Africa"), ("Toto", "Africa - Acoustic")),
         (("Toto", "Africa"), ("Toto", "Africa (Karaoke Version)")),
         (("Lil Nas X", "Old Town Road"), ("Lil Nas X, Billy Ray Cyrus", "Old Town Road - Remix")),
+        # Another artist's live recording is a cover.
+        (("Toto", "Africa"), ("Karaoke Hits Band", "Africa - Live")),
         # A different part of a multi-part piece.
         (
             ("Pink Floyd", "Shine On You Crazy Diamond (Parts I-V)"),
@@ -107,4 +147,4 @@ def test_the_same_song_matches(proposal, track):
     ],
 )
 def test_a_different_song_does_not_match(proposal, track):
-    assert track_matches(*proposal, *track) is False
+    assert recording_match(*proposal, *track) is None
