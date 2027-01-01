@@ -94,13 +94,14 @@ class Problem(Exception):
         """Set the code, the user-facing message, the HTTP status and whether a retry can help.
 
         write_not_started is set when the error came before any provider write, such as a failed
-        token refresh.
+        token refresh. retry_after is set on a rate limit that said how many seconds to wait.
         """
         self.code = code
         self.message = message
         self.status = status
         self.retryable = retryable
         self.write_not_started = False
+        self.retry_after: float | None = None
 
 
 @dataclass

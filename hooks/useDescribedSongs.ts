@@ -16,6 +16,8 @@ export interface DescribeSummary {
   found: number;
   notFound: boolean;
   unchecked: boolean;
+  rateLimited: boolean;
+  retryAfter: number | null;
 }
 
 // The songs in the playlist and the suggestions the catalog missed, kept together so a song
@@ -33,6 +35,8 @@ const summarize = (result: DescribeResult, size: DescribedSize): DescribeSummary
   found: result.songs.length,
   notFound: result.missed.some((song) => song.status === 'not_found'),
   unchecked: result.missed.some((song) => song.status === 'lookup_failed'),
+  rateLimited: result.rateLimited,
+  retryAfter: result.retryAfter,
 });
 
 const withIds = (songs: DescribedSong[]): DraftSong[] =>

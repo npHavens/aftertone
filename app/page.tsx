@@ -18,6 +18,7 @@ import { useScanner } from '@/hooks/useScanner';
 import { useDescribedSongs } from '@/hooks/useDescribedSongs';
 import { api, ApiError, errorMessage } from '@/lib/api';
 import { describedTrackIds, repeatedSongIds, selectedTrackIds } from '@/lib/playlist-selection';
+import { formatWait } from '@/lib/utils';
 import { usePublishOperation } from '@/hooks/usePublishOperation';
 import type { DraftSong } from '@/types';
 import type { DescribeSummary } from '@/hooks/useDescribedSongs';
@@ -55,12 +56,20 @@ function describedHelp(
   return 'Your songs, in this order. Ready when you are.';
 }
 
+// The music service turned the lookups away for sending too many, and may have said for how long.
+function rateLimitNote(retryAfter: number | null, service: string): string {
+  const wait = retryAfter === null ? 'a little while' : formatWait(retryAfter);
+
+  return `${service} asked Aftertone to slow down, so the rest couldn’t be checked. Try again in ${wait}.`;
+}
+
 // Why a description came back with fewer songs than asked for, from what its lookups found.
 function shortListNote(summary: DescribeSummary | null, service: string): string | null {
   if (!summary || summary.found >= summary.size) return null;
   const reasons: string[] = [];
   if (summary.notFound) reasons.push(`Some of Gemini’s suggestions weren’t on ${service}.`);
-  if (summary.unchecked) reasons.push(`Some couldn’t be checked on ${service} right now.`);
+  if (summary.rateLimited) reasons.push(rateLimitNote(summary.retryAfter, service));
+  else if (summary.unchecked) reasons.push(`Some couldn’t be checked on ${service} right now.`);
   // With nothing missed, every suggestion was found: Gemini just suggested fewer.
   if (!reasons.length) reasons.push('Gemini suggested fewer songs than that.');
 

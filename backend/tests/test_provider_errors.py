@@ -1,9 +1,44 @@
 import logging
+from datetime import UTC, datetime
 
 import httpx
 import pytest
 
-from app.providers import ERROR_DETAIL_LIMIT, endpoint, log_refusal, provider_error_detail
+from app.providers import (
+    ERROR_DETAIL_LIMIT,
+    endpoint,
+    log_refusal,
+    provider_error_detail,
+    retry_after_seconds,
+)
+
+NOW = datetime(2026, 10, 21, 7, 27, 30, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("value", "seconds"),
+    [
+        ("30", 30),
+        ("0", 0),
+        ("15005", 15005),
+        # An HTTP date, 30 seconds after NOW.
+        ("Wed, 21 Oct 2026 07:28:00 GMT", 30),
+        # The same moment written with "-0000", which RFC 5322 uses for UTC too.
+        ("Wed, 21 Oct 2026 07:28:00 -0000", 30),
+        # A date already past means there's nothing left to wait.
+        ("Wed, 21 Oct 2026 07:00:00 GMT", 0),
+        ("", None),
+        ("soon", None),
+        ("-5", None),
+        ("Wed, 99 Foo 2026 99:99:99 GMT", None),
+        # Not ASCII digits, though str.isdigit() accepts it.
+        ("²", None),
+        # Too many digits to be a real wait; float() would make it inf.
+        ("9" * 400, None),
+    ],
+)
+def test_retry_after_says_how_many_seconds_to_wait(value, seconds):
+    assert retry_after_seconds(value, NOW) == seconds
 
 
 @pytest.mark.parametrize(

@@ -67,6 +67,16 @@ SONG_LOOKUP_TIMEOUT_SECONDS = 8
 # timeout is cut to the time left, so describing answers inside the frontend proxy's 120-second
 # limit. A lookup that can't start in time is reported as lookup_failed.
 DESCRIBE_TIME_LIMIT_SECONDS = 105
+# Seconds to pause every lookup after a rate limit that doesn't say how long to wait, as Apple
+# Music's don't; one that does is waited out for that long instead. The refused lookups are sent
+# again after the pause. Each rate limit uses up one pause, whether or not it said how long, so a
+# service that keeps refusing is asked only so many times. A rate limit after the last pause
+# stops the lookups.
+RATE_LIMIT_PAUSES = (5, 10, 20)
+# The longest wait a rate limit can ask for and still be waited out. A longer one, such as the
+# hours Spotify asks for once an app's quota is used up, stops the lookups at once, and the
+# user is told how long the service asked them to wait.
+LONGEST_RATE_LIMIT_WAIT_SECONDS = 30
 # What a catalog response that isn't shaped as expected raises while it's read.
 MALFORMED_CATALOG_ERRORS = (KeyError, IndexError, TypeError, AttributeError)
 
@@ -142,10 +152,16 @@ class DescribeResult(TypedDict):
     songs are the first proposals the catalog had, up to the size asked for. missed are the
     proposals that were checked but not found, or couldn't be checked, so the user can still
     search for them. Proposals after the list filled weren't checked and aren't returned.
+    rateLimited is true when the music service's rate limit stopped the lookups, and
+    retryAfter is then how many seconds it asked to wait, if it said.
+
+    The frontend's DescribeResult in types/index.ts mirrors it; change both together.
     """
 
     songs: list[DescribedSong]
     missed: list[DescribedSong]
+    rateLimited: bool
+    retryAfter: float | None
 
 
 class TrackSearchResult(TypedDict):
@@ -698,12 +714,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session: Session,
         proposals: list[SongProposal],
         size: int,
-    ) -> tuple[list[DescribedSong], list[DescribedSong]]:
+    ) -> DescribeResult:
         """Look up proposals in Gemini's order until size different tracks are found.
 
         Returns the first size found songs and the checked proposals that missed, both in
         Gemini's order. At most SONG_LOOKUPS lookups run at once. None starts once size tracks
-        are found or the user has left, and after a rate limit the rest are listed as not
+        are found or the user has left. A rate limit pauses every lookup and sends the refused
+        ones again (see pause_for()); one that stops the lookups leaves the rest listed as not
         checked without being sent. Running lookups are never cancelled, because one may be
         saving a refreshed Spotify token. outcome() raises what must fail the whole description.
         """
@@ -749,31 +766,96 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         found_tracks: set[str] = set()
         failed = False
         abandoned = False
+        pauses = iter(RATE_LIMIT_PAUSES)
+        # No lookup is sent before this time.monotonic() value, while a rate limit is waited out.
+        resume_at = 0.0
+        # The rate limit that stopped the lookups, if one did.
         rate_limit: Problem | None = None
 
+        def pause_for(problem: Problem) -> float | None:
+            # Uses up the next of RATE_LIMIT_PAUSES and returns the wait: the one the rate limit
+            # asked for, or else that pause. None stops the lookups: the pauses are used up, the
+            # wait is too long to spend here, or it wouldn't leave time for a lookup after it.
+            pause = next(pauses, None)
+            if pause is None:
+                return None
+            wait = pause if problem.retry_after is None else problem.retry_after
+            time_left = started + DESCRIBE_TIME_LIMIT_SECONDS - time.monotonic()
+            if (
+                wait > LONGEST_RATE_LIMIT_WAIT_SECONDS
+                or wait + SONG_LOOKUP_TIMEOUT_SECONDS > time_left
+            ):
+                return None
+            return wait
+
         async def check(song: SongProposal) -> ProviderTrack | BaseException | None:
-            nonlocal rate_limit
+            nonlocal rate_limit, resume_at
+            sent_at = time.monotonic()
             try:
                 return await look_up(song)
             except Problem as problem:
-                if problem.code == "rate_limited":
-                    rate_limit = problem
+                # A lookup sent before the current pause ends was refused in the same burst as
+                # the one that started it, so it's sent again after that pause without using up
+                # another.
+                if problem.code == "rate_limited" and rate_limit is None and sent_at >= resume_at:
+                    wait = pause_for(problem)
+                    if wait is None:
+                        rate_limit = problem
+                    else:
+                        resume_at = time.monotonic() + wait
                 return problem
             except Exception as error:
                 return error
 
-        async def worker() -> None:
-            nonlocal failed, abandoned
-            for index, song in upcoming:
-                if len(found_tracks) >= size or failed or abandoned:
-                    return
+        async def may_send() -> bool:
+            # Waits out any pause, then says whether a lookup may start: not once the list is
+            # full, a lookup has failed the description or the user has left. Nothing is awaited
+            # between the last check and the caller's lookup, so none starts during a pause that
+            # another worker began while this one waited.
+            nonlocal abandoned
+            while True:
+                while (delay := resume_at - time.monotonic()) > 0:
+                    await asyncio.sleep(delay)
                 if await request.is_disconnected():
                     abandoned = True
+                if len(found_tracks) >= size or failed or abandoned:
+                    return False
+                if resume_at <= time.monotonic():
+                    return True
+
+        async def answer(
+            song: SongProposal,
+        ) -> tuple[ProviderTrack | BaseException | None, bool] | None:
+            # Looks song up, sending it again after each rate limit that's waited out. Returns
+            # its result and whether it went unsent because a rate limit had stopped the
+            # lookups, or None if the lookups stopped before it was sent. A song that was sent
+            # and refused keeps its own refusal when they stop, so it's listed as lookup_failed,
+            # neither dropped nor counted as unsent.
+            refusal: Problem | None = None
+            while True:
+                if not await may_send():
+                    return None if refusal is None else (refusal, False)
+                # Once a rate limit has stopped the lookups, the rest aren't sent, so they don't
+                # extend it. They get its Problem and are listed as not checked.
+                if rate_limit is not None:
+                    return (rate_limit, True) if refusal is None else (refusal, False)
+                result = await check(song)
+                if (
+                    isinstance(result, Problem)
+                    and result.code == "rate_limited"
+                    and rate_limit is None
+                ):
+                    refusal = result
+                    continue
+                return result, False
+
+        async def worker() -> None:
+            nonlocal failed
+            for index, song in upcoming:
+                answered = await answer(song)
+                if answered is None:
                     return
-                # Once the service has rate-limited a lookup, the rest aren't sent, so they
-                # don't extend the limit. They get the same Problem and are listed as not checked.
-                unsent = rate_limit is not None
-                result = rate_limit if unsent else await check(song)
+                result, unsent = answered
                 try:
                     checked[index] = outcome(song, result)
                 except Exception:
@@ -806,7 +888,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 len(proposals),
                 ", ".join(f"{count} {reason}" for reason, count in unchecked.most_common()),
             )
-        return playlist_and_misses(checked, size)
+        songs, missed = playlist_and_misses(checked, size)
+        return {
+            "songs": songs,
+            "missed": missed,
+            "rateLimited": rate_limit is not None,
+            "retryAfter": rate_limit.retry_after if rate_limit else None,
+        }
 
     @app.post("/api/describe", response_model=None)
     async def describe(request: Request, body: Description) -> DescribeResult:
@@ -837,8 +925,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         proposals = await ask_gemini(request, started, "description", [prompt], SongProposals)
         songs = [song for song in proposals.songs if song.artist.strip() and song.title.strip()]
-        found, missed = await resolve_songs(request, started, session, songs[:count], body.size)
-        return {"songs": found, "missed": missed}
+        return await resolve_songs(request, started, session, songs[:count], body.size)
 
     @app.post("/api/playlists", response_model=None)
     async def publish(request: Request, draft: Playlist) -> Operation:
