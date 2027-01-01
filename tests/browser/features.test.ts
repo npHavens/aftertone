@@ -39,7 +39,7 @@ function song(id: string, title: string, artist = 'Test artist') {
   return { id, title, artist, durationMs: 200000, url: null };
 }
 
-// Two songs the catalog found around one it didn't, as /api/describe returns them.
+// Two songs the catalog found and one suggestion it didn't, as /api/describe returns them.
 function describedSongs() {
   return {
     songs: [
@@ -49,14 +49,16 @@ function describedSongs() {
         track: song('song1', 'Morning song'),
       },
       {
-        proposal: { artist: 'Lost artist', title: 'Missing song' },
-        status: 'not_found',
-        track: null,
-      },
-      {
         proposal: { artist: 'Test artist', title: 'Evening song' },
         status: 'found',
         track: song('song2', 'Evening song'),
+      },
+    ],
+    missed: [
+      {
+        proposal: { artist: 'Lost artist', title: 'Missing song' },
+        status: 'not_found',
+        track: null,
       },
     ],
   };
@@ -162,6 +164,11 @@ async function describe(page: Page, description = 'Songs for a rainy Sunday morn
   await page.getByRole('tab', { name: 'Describe' }).click();
   await page.getByLabel('Describe your playlist').fill(description);
   await page.getByRole('button', { name: 'Suggest songs' }).click();
+}
+
+// Opens the collapsed list of suggestions the catalog missed.
+async function showMissed(page: Page) {
+  await page.locator('.missed-songs summary').click();
 }
 
 function completedPublish(addedCount: number) {
@@ -1269,7 +1276,7 @@ test('removing a photo while it is being shrunk lets the next photo start', asyn
 });
 
 for (const service of ['spotify', 'apple-music']) {
-  test(`${service}: described songs publish only once every song is found or removed`, async () => {
+  test(`${service}: described songs publish right away, with missed suggestions set aside`, async () => {
     const descriptions: unknown[] = [];
     const publishes: string[][] = [];
 
@@ -1289,15 +1296,34 @@ for (const service of ['spotify', 'apple-music']) {
     }, service);
 
     try {
+      await page.getByRole('tab', { name: 'Describe' }).click();
+      await page.getByRole('radio', { name: '25' }).check();
       await describe(page);
       const label = service === 'spotify' ? 'Spotify' : 'Apple Music';
-      await page.getByText(`Not found on ${label}`).waitFor();
-      assert.deepEqual(descriptions, [{ description: 'Songs for a rainy Sunday morning' }]);
+
+      assert.deepEqual(descriptions, [
+        { description: 'Songs for a rainy Sunday morning', size: 25 },
+      ]);
+
+      const note = page.getByText('Found 2 of the 25 songs you asked for.');
+      await note.waitFor();
+
+      assert.equal(
+        await note.textContent(),
+        `Found 2 of the 25 songs you asked for. Some of Gemini’s suggestions weren’t on ${label}.`,
+      );
+
+      // The missed suggestion waits, collapsed, outside the playlist.
+      const missed = page.locator('.missed-songs');
+      await missed.getByText(`1 suggestion wasn’t on ${label}`).waitFor();
+      assert.equal(await missed.getByText(`Not found on ${label}`).isVisible(), false);
+      await showMissed(page);
+      await missed.getByText(`Not found on ${label}`).waitFor();
       const publish = page.getByRole('button', { name: 'Make my playlist' });
-      await page.getByText('Search for or remove the marked song.').waitFor();
-      assert.equal(await publish.isDisabled(), true);
-      await page.getByRole('button', { name: 'Remove Missing song' }).click();
+      assert.equal(await publish.isEnabled(), true);
       await page.getByRole('button', { name: 'Remove Evening song' }).click();
+      // The note reports what the description found, not what the user kept.
+      assert.match((await note.textContent()) ?? '', /^Found 2 of the 25 songs/);
       await publish.click();
       await page.getByRole('heading', { name: 'Back in rotation.' }).waitFor();
       assert.deepEqual(publishes, [['song1']]);
@@ -1307,7 +1333,7 @@ for (const service of ['spotify', 'apple-music']) {
   });
 }
 
-test('a song that was not found can be chosen from a search, in its place', async () => {
+test('a missed suggestion can be found by search and joins the end of the playlist', async () => {
   const searches: (string | null)[] = [];
   const publishes: string[][] = [];
 
@@ -1327,20 +1353,31 @@ test('a song that was not found can be chosen from a search, in its place', asyn
 
   try {
     await describe(page);
+    await showMissed(page);
     await page.getByRole('button', { name: 'Search for Missing song' }).click();
     await page.getByRole('button', { name: 'Search', exact: true }).click();
     await page.getByRole('button', { name: 'Choose Found song by Lost artist' }).click();
-    await page.getByText('Not found on Spotify').waitFor({ state: 'detached' });
+    // With nothing left missed, the collapsed list goes away.
+    await page.locator('.missed-songs').waitFor({ state: 'detached' });
+    assert.equal(await page.locator('.song-review').nth(2).getByText('Found song').count(), 1);
 
     assert.equal(
       await page.evaluate(() => document.activeElement?.getAttribute('aria-label')),
       'Find another match for Found song',
     );
 
+    // Leaving the tab and coming back remounts the list; the added song doesn't take focus again.
+    const describeTab = page.getByRole('tab', { name: 'Describe' });
+    await describeTab.focus();
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.press('ArrowRight');
+    await page.getByText('Found song').waitFor();
+    assert.equal(await describeTab.evaluate((tab) => tab === document.activeElement), true);
+
     await page.getByRole('button', { name: 'Make my playlist' }).click();
     await page.getByRole('heading', { name: 'Back in rotation.' }).waitFor();
     assert.deepEqual(searches, ['Lost artist Missing song']);
-    assert.deepEqual(publishes, [['song1', 'found1', 'song2']]);
+    assert.deepEqual(publishes, [['song1', 'song2', 'found1']]);
   } finally {
     await context.close();
   }
@@ -1365,11 +1402,12 @@ test('a song whose track is already in the playlist is replaced or removed first
 
   try {
     await describe(page);
+    await showMissed(page);
     await page.getByRole('button', { name: 'Search for Missing song' }).click();
     await page.getByRole('button', { name: 'Search', exact: true }).click();
     await page.getByRole('button', { name: 'Choose Morning song by Test artist' }).click();
-    // The repeat is the second row, not the first song that already had this track.
-    const repeat = page.locator('.song-review').nth(1);
+    // The repeat is the added last row, not the first song that already had this track.
+    const repeat = page.locator('.song-review').nth(2);
     await repeat.getByText('Already in this playlist').waitFor();
     await page.getByText('Search for or remove the marked song.').waitFor();
     const publish = page.getByRole('button', { name: 'Make my playlist' });
@@ -1383,7 +1421,7 @@ test('a song whose track is already in the playlist is replaced or removed first
   }
 });
 
-test('a song the catalog could not check says so and can be searched for', async () => {
+test('a suggestion the catalog could not check says so and can be searched for', async () => {
   const publishes: string[][] = [];
 
   const { page, context } = await fixturePage(async (route, path) => {
@@ -1396,6 +1434,8 @@ test('a song the catalog could not check says so and can be searched for', async
               status: 'found',
               track: song('song1', 'Morning song'),
             },
+          ],
+          missed: [
             {
               proposal: { artist: 'Lost artist', title: 'Unchecked song' },
               status: 'lookup_failed',
@@ -1417,16 +1457,48 @@ test('a song the catalog could not check says so and can be searched for', async
 
   try {
     await describe(page);
+    await page.getByText('1 suggestion wasn’t found on Spotify or couldn’t be checked').waitFor();
+
+    await page
+      .getByText(
+        'Found 1 of the 15 songs you asked for. Some couldn’t be checked on Spotify right now.',
+      )
+      .waitFor();
+
+    await showMissed(page);
     await page.getByText('Couldn’t check Spotify right now').waitFor();
     assert.equal(await page.getByText('Not found on Spotify').count(), 0);
     const publish = page.getByRole('button', { name: 'Make my playlist' });
-    assert.equal(await publish.isDisabled(), true);
+    assert.equal(await publish.isEnabled(), true);
     await page.getByRole('button', { name: 'Search for Unchecked song' }).click();
     await page.getByRole('button', { name: 'Search', exact: true }).click();
     await page.getByRole('button', { name: 'Choose Found song by Lost artist' }).click();
     await publish.click();
     await page.getByRole('heading', { name: 'Back in rotation.' }).waitFor();
     assert.deepEqual(publishes, [['song1', 'found1']]);
+  } finally {
+    await context.close();
+  }
+});
+
+test('a description whose suggestions all missed is still a review to finish', async () => {
+  const { page, context } = await connectionPage(async (route, path) => {
+    if (path !== '/api/describe') return false;
+    await route.fulfill({ json: { songs: [], missed: describedSongs().missed } });
+
+    return true;
+  }, 'spotify');
+
+  try {
+    await describe(page);
+    await page.getByText('Found 0 of the 15 songs you asked for.').waitFor();
+    const steps = page.getByRole('navigation', { name: 'Playlist creation steps' });
+    assert.equal(await steps.locator('.step.active').textContent(), '03Review matches');
+    // Disconnecting would clear the missed suggestions, so it asks first.
+    page.once('dialog', (dialog) => void dialog.dismiss());
+    await page.getByRole('button', { name: 'Disconnect' }).click();
+    await page.locator('.missed-songs summary').waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Connect Spotify' }).count(), 0);
   } finally {
     await context.close();
   }
@@ -1455,7 +1527,7 @@ test('disconnecting clears described songs, and a late description never returns
 
   try {
     await describe(page);
-    await page.getByText('Not found on Spotify').waitFor();
+    await page.getByText('Morning song').waitFor();
     await page.getByRole('button', { name: 'Suggest new songs' }).click();
     await until(() => held.length === 1);
     page.once('dialog', (dialog) => void dialog.accept());
@@ -1495,7 +1567,7 @@ test('a busy model keeps the description so it can be tried again', async () => 
     await page.getByRole('alert').filter({ hasText: 'Gemini is busy right now.' }).waitFor();
     assert.equal(await page.locator('.song-review').count(), 0);
     await page.getByRole('button', { name: 'Suggest songs' }).click();
-    await page.getByText('Not found on Spotify').waitFor();
+    await page.getByText('Morning song').waitFor();
     assert.equal(describes, 2);
     assert.equal(await page.getByRole('alert').filter({ hasText: 'Gemini is busy' }).count(), 0);
   } finally {
@@ -1547,7 +1619,7 @@ test('the playlist comes from the selected tab, and arrow keys switch tabs', asy
     // The confirmed album stays under Photos but isn't part of a described playlist.
     await page.getByLabel('Describe your playlist').fill('Songs for a rainy Sunday morning');
     await page.getByRole('button', { name: 'Suggest songs' }).click();
-    await page.getByRole('button', { name: 'Remove Missing song' }).click();
+    await page.getByText('Morning song').waitFor();
     await page.getByRole('button', { name: 'Make my playlist' }).click();
     await page.getByRole('heading', { name: 'Back in rotation.' }).waitFor();
     assert.deepEqual(publishes, [['song1', 'song2']]);
@@ -1565,8 +1637,10 @@ test('starting a new mix after a publish clears the description, songs and name'
   });
 
   try {
+    await page.getByRole('tab', { name: 'Describe' }).click();
+    await page.getByRole('radio', { name: '50' }).check();
     await describe(page);
-    await page.getByRole('button', { name: 'Remove Missing song' }).click();
+    await page.getByText('Morning song').waitFor();
     await page.getByLabel('Playlist name').fill('Rainy Sunday');
     await page.getByRole('button', { name: 'Make my playlist' }).click();
     await page.getByRole('button', { name: 'Start a new mix' }).click();
@@ -1574,6 +1648,7 @@ test('starting a new mix after a publish clears the description, songs and name'
     await page.getByText('Morning song').waitFor({ state: 'detached' });
     assert.equal(await page.getByLabel('Describe your playlist').isEnabled(), true);
     assert.equal(await page.getByLabel('Describe your playlist').inputValue(), '');
+    assert.equal(await page.getByRole('radio', { name: '15' }).isChecked(), true);
   } finally {
     await context.close();
   }

@@ -19,6 +19,8 @@ import { useDescribedSongs } from '@/hooks/useDescribedSongs';
 import { api, ApiError, errorMessage } from '@/lib/api';
 import { describedTrackIds, repeatedSongIds, selectedTrackIds } from '@/lib/playlist-selection';
 import { usePublishOperation } from '@/hooks/usePublishOperation';
+import type { DraftSong } from '@/types';
+import type { DescribeSummary } from '@/hooks/useDescribedSongs';
 import { PublishResult } from '@/components/playlist/PublishResult';
 
 type MusicKitInstance = { authorize: () => Promise<string>; unauthorize: () => Promise<void> };
@@ -37,13 +39,45 @@ declare global {
 // Start a new mix resets the name to this, so a finished playlist's name isn't reused by accident.
 const defaultPlaylistName = 'My rediscovered favorites';
 
-function describedHelp(describing: boolean, songCount: number, toFix: number): string {
+function describedHelp(
+  describing: boolean,
+  songCount: number,
+  missedCount: number,
+  toFix: number,
+): string {
   if (describing) return 'Picking songs for your description…';
+  if (!songCount && missedCount)
+    return 'Search for a missed suggestion, or describe it differently.';
   if (!songCount) return 'Describe what you want to hear to get song suggestions.';
   if (toFix === 1) return 'Search for or remove the marked song.';
   if (toFix) return `Search for or remove the ${toFix} marked songs.`;
 
   return 'Your songs, in this order. Ready when you are.';
+}
+
+// Why a description came back with fewer songs than asked for, from what its lookups found.
+function shortListNote(summary: DescribeSummary | null, service: string): string | null {
+  if (!summary || summary.found >= summary.size) return null;
+  const reasons: string[] = [];
+  if (summary.notFound) reasons.push(`Some of Gemini’s suggestions weren’t on ${service}.`);
+  if (summary.unchecked) reasons.push(`Some couldn’t be checked on ${service} right now.`);
+  // With nothing missed, every suggestion was found: Gemini just suggested fewer.
+  if (!reasons.length) reasons.push('Gemini suggested fewer songs than that.');
+
+  return [`Found ${summary.found} of the ${summary.size} songs you asked for.`, ...reasons].join(
+    ' ',
+  );
+}
+
+function missedSummary(missed: DraftSong[], service: string): string {
+  const count =
+    missed.length === 1 ? '1 suggestion wasn’t' : `${missed.length} suggestions weren’t`;
+
+  const unchecked = missed.some((song) => song.status === 'lookup_failed');
+
+  return unchecked
+    ? `${count} found on ${service} or couldn’t be checked`
+    : `${count} on ${service}`;
 }
 
 export default function Home() {
@@ -60,6 +94,8 @@ export default function Home() {
   );
 
   const describer = useDescribedSongs(session?.csrfToken, sessionIdentity);
+  // The missed suggestion the user last added to the playlist, whose new row takes focus.
+  const [addedSongId, setAddedSongId] = useState<string | null>(null);
   const [source, setSource] = useState<PlaylistSource>('photos');
   // A new key empties the description box once its mix is published and the user starts anew.
   const [describeFormKey, setDescribeFormKey] = useState(0);
@@ -92,12 +128,15 @@ export default function Home() {
     ? (JSON.parse(publisher.pending.body) as { name: string; trackIds: string[] })
     : null;
 
-  // Every song or album shown is in the playlist, so each must be resolved or removed first.
+  // Every album, and every song in the playlist, must be resolved or removed first. A
+  // description whose suggestions all missed still needs a song found.
   const unresolved = fromDescription
-    ? describer.describing || toFix > 0
+    ? describer.describing || toFix > 0 || !describer.songs.length
     : scanner.items.some((item) => item.status !== 'confirmed');
 
-  const hasDraft = fromDescription ? !!describer.songs.length : !!scanner.items.length;
+  // Missed suggestions alone still make a review to finish.
+  const hasDescribed = !!describer.songs.length || !!describer.missed.length;
+  const hasDraft = fromDescription ? hasDescribed : !!scanner.items.length;
   const mixReady = fromDescription ? !!trackIds.length : !!albums.length;
   const service = session?.service === 'apple-music' ? 'Apple Music' : 'Spotify';
 
@@ -161,7 +200,7 @@ export default function Home() {
 
   async function disconnect() {
     if (
-      (scanner.items.length || describer.songs.length) &&
+      (scanner.items.length || hasDescribed) &&
       !window.confirm(
         'Disconnect and clear your albums and songs? Your playlist name will be kept.',
       )
@@ -424,14 +463,14 @@ export default function Home() {
                   available={!!session?.capabilities.recognition}
                   locked={locked}
                   describing={describer.describing}
-                  described={!!describer.songs.length}
+                  described={hasDescribed}
                   error={describer.error}
-                  onDescribe={(description) => void describer.describe(description)}
+                  onDescribe={(description, size) => void describer.describe(description, size)}
                   onCancel={describer.cancel}
                 />
               </div>
             </section>
-            {fromDescription && !!describer.songs.length && (
+            {fromDescription && hasDescribed && (
               <section className="review-section">
                 <div className="section-heading">
                   <h2>
@@ -440,23 +479,53 @@ export default function Home() {
                   <span>{describer.songs.length} songs</span>
                 </div>
                 <p className="helper">
-                  Gemini suggested these from your description. Remove anything that doesn’t fit,
-                  and search for or remove each marked song.
+                  {shortListNote(describer.summary, service) ??
+                    'Gemini suggested these from your description, and each one is on ' +
+                      `${service}. Remove anything that doesn’t fit.`}
                 </p>
-                <ol className="song-list panel">
-                  {describer.songs.map((song, index) => (
-                    <ReviewSong
-                      key={song.id}
-                      song={song}
-                      number={index + 1}
-                      service={service}
-                      repeated={repeated.has(song.id)}
-                      locked={locked}
-                      onChoose={(track) => describer.choose(song.id, track)}
-                      onRemove={() => describer.remove(song.id)}
-                    />
-                  ))}
-                </ol>
+                {!!describer.songs.length && (
+                  <ol className="song-list panel">
+                    {describer.songs.map((song, index) => (
+                      <ReviewSong
+                        key={song.id}
+                        song={song}
+                        number={index + 1}
+                        service={service}
+                        repeated={repeated.has(song.id)}
+                        locked={locked}
+                        focusOnMount={song.id === addedSongId}
+                        onFocused={() => setAddedSongId(null)}
+                        onChoose={(track) => describer.choose(song.id, track)}
+                        onRemove={() => describer.remove(song.id)}
+                      />
+                    ))}
+                  </ol>
+                )}
+                {!!describer.missed.length && (
+                  <details className="missed-songs">
+                    <summary>{missedSummary(describer.missed, service)}</summary>
+                    <p className="helper">
+                      Search for one to add it to the end of your playlist, or remove it from this
+                      list.
+                    </p>
+                    <ol className="song-list">
+                      {describer.missed.map((song) => (
+                        <ReviewSong
+                          key={song.id}
+                          song={song}
+                          service={service}
+                          repeated={false}
+                          locked={locked}
+                          onChoose={(track) => {
+                            setAddedSongId(song.id);
+                            describer.choose(song.id, track);
+                          }}
+                          onRemove={() => describer.remove(song.id)}
+                        />
+                      ))}
+                    </ol>
+                  </details>
+                )}
               </section>
             )}
             {!fromDescription && !!scanner.items.length && (
@@ -545,7 +614,12 @@ export default function Home() {
               </button>
               <p className="helper">
                 {fromDescription
-                  ? describedHelp(describer.describing, describer.songs.length, toFix)
+                  ? describedHelp(
+                      describer.describing,
+                      describer.songs.length,
+                      describer.missed.length,
+                      toFix,
+                    )
                   : trackIds.length > 500
                     ? 'Choose 500 tracks or fewer. Open an album’s track list to deselect songs.'
                     : unresolved

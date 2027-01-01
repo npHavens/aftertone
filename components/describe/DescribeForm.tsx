@@ -1,8 +1,10 @@
 'use client';
 import { useId, useState } from 'react';
+import type { DescribedSize } from '@/types';
 
 // Mirrors the Description model's limit in backend/app/main.py.
 const maxLength = 300;
+const describedSizes: DescribedSize[] = [15, 25, 50];
 
 interface DescribeFormProps {
   connected: boolean;
@@ -11,7 +13,7 @@ interface DescribeFormProps {
   describing: boolean;
   described: boolean;
   error: string;
-  onDescribe: (description: string) => void;
+  onDescribe: (description: string, size: DescribedSize) => void;
   onCancel: () => void;
 }
 
@@ -26,6 +28,7 @@ export function DescribeForm({
   onCancel,
 }: DescribeFormProps) {
   const [description, setDescription] = useState('');
+  const [size, setSize] = useState<DescribedSize>(15);
   const fieldId = useId();
   const usable = connected && available && !locked;
   const trimmed = description.trim();
@@ -35,7 +38,7 @@ export function DescribeForm({
       className="describe-form"
       onSubmit={(event) => {
         event.preventDefault();
-        if (usable && trimmed && !describing) onDescribe(trimmed);
+        if (usable && trimmed && !describing) onDescribe(trimmed, size);
       }}
     >
       <label htmlFor={fieldId}>Describe your playlist</label>
@@ -50,8 +53,23 @@ export function DescribeForm({
         onChange={(event) => setDescription(event.target.value)}
       />
       <small id={`${fieldId}-hint`}>
-        You’ll get up to 15 songs to review. {description.length}/{maxLength}
+        {description.length}/{maxLength}
       </small>
+      <fieldset className="size-choice" disabled={!usable || describing}>
+        <legend>How many songs?</legend>
+        {describedSizes.map((choice) => (
+          <label key={choice}>
+            <input
+              type="radio"
+              name={`${fieldId}-size`}
+              value={choice}
+              checked={size === choice}
+              onChange={() => setSize(choice)}
+            />
+            <span>{choice}</span>
+          </label>
+        ))}
+      </fieldset>
       <div className="describe-actions">
         <button className="button" disabled={!usable || describing || !trimmed}>
           {describing ? 'Picking songs…' : described ? 'Suggest new songs' : 'Suggest songs'}{' '}
@@ -65,8 +83,8 @@ export function DescribeForm({
       </div>
       {describing && (
         <p className="helper" role="status">
-          Gemini is picking songs from your description. Then we find each one in your music
-          service.
+          Gemini is picking songs from your description. Then we check them in your music service,
+          in order, until the playlist is full.
         </p>
       )}
       {error && (

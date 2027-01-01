@@ -1,10 +1,45 @@
 'use client';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { api, errorMessage } from '@/lib/api';
-import type { DescribedSong, DraftSong, ProviderTrack } from '@/types';
+import type {
+  DescribedSize,
+  DescribedSong,
+  DescribeResult,
+  DraftSong,
+  ProviderTrack,
+} from '@/types';
+
+// What the last description found, for explaining a short playlist. It keeps the response's
+// counts while the user removes songs or adds missed ones.
+export interface DescribeSummary {
+  size: DescribedSize;
+  found: number;
+  notFound: boolean;
+  unchecked: boolean;
+}
+
+// The songs in the playlist and the suggestions the catalog missed, kept together so a song
+// moves between the lists in one update.
+interface Described {
+  songs: DraftSong[];
+  missed: DraftSong[];
+  summary: DescribeSummary | null;
+}
+
+const empty: Described = { songs: [], missed: [], summary: null };
+
+const summarize = (result: DescribeResult, size: DescribedSize): DescribeSummary => ({
+  size,
+  found: result.songs.length,
+  notFound: result.missed.some((song) => song.status === 'not_found'),
+  unchecked: result.missed.some((song) => song.status === 'lookup_failed'),
+});
+
+const withIds = (songs: DescribedSong[]): DraftSong[] =>
+  songs.map((song) => ({ ...song, id: crypto.randomUUID() }));
 
 export function useDescribedSongs(csrf: string | undefined, sessionIdentity: string | null) {
-  const [songs, setSongs] = useState<DraftSong[]>([]);
+  const [described, setDescribed] = useState<Described>(empty);
   const [describing, setDescribing] = useState(false);
   const [error, setError] = useState('');
   const request = useRef<AbortController | null>(null);
@@ -17,7 +52,7 @@ export function useDescribedSongs(csrf: string | undefined, sessionIdentity: str
 
   const reset = useCallback(() => {
     cancel();
-    setSongs([]);
+    setDescribed(empty);
     setError('');
   }, [cancel]);
 
@@ -25,7 +60,7 @@ export function useDescribedSongs(csrf: string | undefined, sessionIdentity: str
   useLayoutEffect(() => () => reset(), [sessionIdentity, reset]);
 
   // The current songs stay until new suggestions arrive, so a failed request loses nothing.
-  async function describe(description: string) {
+  async function describe(description: string, size: DescribedSize) {
     cancel();
     const controller = new AbortController();
     request.current = controller;
@@ -33,15 +68,22 @@ export function useDescribedSongs(csrf: string | undefined, sessionIdentity: str
     setError('');
 
     try {
-      // Mirrors DescribeResult in backend/app/main.py.
-      const result = await api<{ songs: DescribedSong[] }>(
+      const result = await api<DescribeResult>(
         '/describe',
-        { method: 'POST', body: JSON.stringify({ description }), signal: controller.signal },
+        {
+          method: 'POST',
+          body: JSON.stringify({ description, size }),
+          signal: controller.signal,
+        },
         csrf,
       );
 
       if (!controller.signal.aborted)
-        setSongs(result.songs.map((song) => ({ ...song, id: crypto.randomUUID() })));
+        setDescribed({
+          songs: withIds(result.songs),
+          missed: withIds(result.missed),
+          summary: summarize(result, size),
+        });
     } catch (error) {
       if (!controller.signal.aborted) setError(errorMessage(error));
     } finally {
@@ -52,14 +94,43 @@ export function useDescribedSongs(csrf: string | undefined, sessionIdentity: str
     }
   }
 
+  // A track chosen for a song in the playlist replaces its match in place. One chosen for a
+  // missed suggestion moves it to the end of the playlist.
   const choose = (id: string, track: ProviderTrack) =>
-    setSongs((current) =>
-      current.map((song): DraftSong =>
-        song.id === id ? { ...song, status: 'found', track } : song,
-      ),
-    );
+    setDescribed((current) => {
+      const chosen = (song: DraftSong): DraftSong => ({ ...song, status: 'found', track });
+      const missedSong = current.missed.find((song) => song.id === id);
 
-  const remove = (id: string) => setSongs((current) => current.filter((song) => song.id !== id));
+      if (missedSong)
+        return {
+          ...current,
+          songs: [...current.songs, chosen(missedSong)],
+          missed: current.missed.filter((song) => song.id !== id),
+        };
 
-  return { songs, describing, error, describe, cancel, choose, remove, reset };
+      return {
+        ...current,
+        songs: current.songs.map((song) => (song.id === id ? chosen(song) : song)),
+      };
+    });
+
+  const remove = (id: string) =>
+    setDescribed((current) => ({
+      ...current,
+      songs: current.songs.filter((song) => song.id !== id),
+      missed: current.missed.filter((song) => song.id !== id),
+    }));
+
+  return {
+    songs: described.songs,
+    missed: described.missed,
+    summary: described.summary,
+    describing,
+    error,
+    describe,
+    cancel,
+    choose,
+    remove,
+    reset,
+  };
 }

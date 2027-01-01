@@ -364,6 +364,61 @@ h2 {
 .describe-form .alert {
   margin-top: 14px;
 }
+.size-choice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0;
+  margin: 16px 0 0;
+  padding: 0;
+  border: 0;
+}
+.size-choice legend {
+  float: left;
+  margin-right: 12px;
+  font-size: 12px;
+  font-weight: bold;
+}
+.size-choice label {
+  position: relative;
+  margin-right: -2px;
+}
+.size-choice input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+}
+.size-choice span {
+  display: inline-block;
+  min-width: 52px;
+  min-height: 44px;
+  padding: 11px 14px;
+  background: var(--paper);
+  color: var(--ink);
+  border: 2px solid var(--ink);
+  font-weight: bold;
+  font-size: 13px;
+  text-align: center;
+  cursor: pointer;
+}
+.size-choice input:checked + span {
+  background: var(--gold);
+}
+.size-choice input:focus-visible + span {
+  outline: 3px solid var(--orange);
+  outline-offset: 2px;
+}
+.size-choice:disabled span {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+.missed-songs {
+  margin-top: 16px;
+}
+.missed-songs .song-list {
+  padding: 4px 0;
+}
 .drop-zone {
   border: 2px dashed #a98c62;
   padding: 29px 18px 22px;

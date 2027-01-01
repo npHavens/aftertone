@@ -1,16 +1,21 @@
 'use client';
-import { useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { TrackSearch } from './TrackSearch';
 import { serviceLink } from '@/lib/api';
 import type { DraftSong, ProviderTrack } from '@/types';
 
 interface ReviewSongProps {
   song: DraftSong;
-  number: number;
+  // Songs in the playlist are numbered; missed suggestions aren't.
+  number?: number;
   service: string;
   // An earlier song in the list already has this song's track.
   repeated: boolean;
   locked: boolean;
+  // A missed suggestion the user just added remounts in the playlist; focus follows it there.
+  // onFocused tells the page it has, so a later remount of the list doesn't take focus again.
+  focusOnMount?: boolean;
+  onFocused?: () => void;
   onChoose: (track: ProviderTrack) => void;
   onRemove: () => void;
 }
@@ -29,12 +34,21 @@ export function ReviewSong({
   service,
   repeated,
   locked,
+  focusOnMount = false,
+  onFocused,
   onChoose,
   onRemove,
 }: ReviewSongProps) {
   const [searching, setSearching] = useState(false);
   const searchId = useId();
   const searchButton = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!focusOnMount) return;
+    searchButton.current?.focus();
+    onFocused?.();
+  }, [focusOnMount, onFocused]);
+
   const { proposal, track } = song;
   // A found song shows the catalog's own title and artist, which is what will be added.
   const title = track?.title ?? proposal.title;
@@ -50,7 +64,7 @@ export function ReviewSong({
     <li className="song-review">
       <div className="song-review-main">
         <span className="song-number" aria-hidden="true">
-          {number.toString().padStart(2, '0')}
+          {number === undefined ? '--' : number.toString().padStart(2, '0')}
         </span>
         <div className="song-info">
           <strong>{title}</strong>

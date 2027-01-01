@@ -1,6 +1,6 @@
 # Aftertone
 
-**Your music, rediscovered.** A local music-playlist app with warm retro colors and blocky computer typography. Connect Spotify or Apple Music, add album photos, review the matches, and create a playlist. AI-generated playlists are a future feature.
+**Your music, rediscovered.** A local music-playlist app with warm retro colors and blocky computer typography. Connect Spotify or Apple Music, then make a playlist two ways: add album photos and review the matches, or describe what you want to hear and choose from the songs Gemini suggests that your service has. Either way, you confirm the list before Aftertone creates the playlist.
 
 Formerly named Discify. Nothing is deployed or provisioned by this implementation.
 
