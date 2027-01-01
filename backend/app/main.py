@@ -213,6 +213,30 @@ def normalize_image(raw: bytes) -> bytes:
         raise Problem("invalid_upload", "This file is not a supported, readable image.") from error
 
 
+def playlist_and_misses(
+    checked: dict[int, DescribedSong], size: int
+) -> tuple[list[DescribedSong], list[DescribedSong]]:
+    """Split songs checked in any order, keyed by proposal position, into playlist and misses.
+
+    The playlist is the first size found songs in proposal order, skipping any whose track an
+    earlier song already has. Lookups finish out of order, so a proposal that was still running
+    when the playlist filled can be found after a later one; it keeps its place and the later
+    one is left out. Misses are every checked song that wasn't found, in proposal order.
+    """
+    songs: list[DescribedSong] = []
+    missed: list[DescribedSong] = []
+    kept: set[str] = set()
+    for index in sorted(checked):
+        song = checked[index]
+        track = song["track"]
+        if track is None:
+            missed.append(song)
+        elif track["id"] not in kept and len(songs) < size:
+            kept.add(track["id"])
+            songs.append(song)
+    return songs, missed
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Build the API with these settings, or with settings read from the environment.
 
@@ -658,14 +682,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"tracks": await providers.search_tracks(session, q.strip())}
 
     async def resolve_songs(
-        started: float, session: Session, proposals: list[SongProposal], size: int
+        request: Request,
+        started: float,
+        session: Session,
+        proposals: list[SongProposal],
+        size: int,
     ) -> tuple[list[DescribedSong], list[DescribedSong]]:
-        """Look up proposals in Gemini's order until size of them are found.
+        """Look up proposals in Gemini's order until size different tracks are found.
 
         Returns the first size found songs and the checked proposals that missed, both in
-        Gemini's order. At most SONG_LOOKUPS lookups run at once, and none starts once size
-        songs are found. Running lookups are never cancelled, because one may be saving a
-        refreshed Spotify token. outcome() raises what must fail the whole description.
+        Gemini's order. At most SONG_LOOKUPS lookups run at once. None starts once size tracks
+        are found or the user has left, and after a rate limit the rest are listed as not
+        checked without being sent. Running lookups are never cancelled, because one may be
+        saving a refreshed Spotify token. outcome() raises what must fail the whole description.
         """
 
         async def look_up(song: SongProposal) -> ProviderTrack | None:
@@ -696,27 +725,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         upcoming = iter(enumerate(proposals))
         checked: dict[int, DescribedSong] = {}
-        found = 0
+        found_tracks: set[str] = set()
         failed = False
+        abandoned = False
+        rate_limit: Problem | None = None
+
+        async def check(song: SongProposal) -> ProviderTrack | BaseException | None:
+            # Once the service has rate-limited a lookup, the rest aren't sent, so they don't
+            # extend the limit. They get the same Problem and are listed as not checked.
+            nonlocal rate_limit
+            if rate_limit is not None:
+                return rate_limit
+            try:
+                return await look_up(song)
+            except Problem as problem:
+                if problem.code == "rate_limited":
+                    rate_limit = problem
+                return problem
+            except Exception as error:
+                return error
 
         async def worker() -> None:
-            nonlocal found, failed
+            nonlocal failed, abandoned
             for index, song in upcoming:
-                # No lookup starts once the playlist is full or the description has failed.
-                if found >= size or failed:
+                if len(found_tracks) >= size or failed or abandoned:
                     return
-                result: ProviderTrack | BaseException | None
-                try:
-                    result = await look_up(song)
-                except Exception as error:
-                    result = error
+                if await request.is_disconnected():
+                    abandoned = True
+                    return
+                result = await check(song)
                 try:
                     checked[index] = outcome(song, result)
                 except Exception:
                     failed = True
                     raise
-                if checked[index]["status"] == "found":
-                    found += 1
+                track = checked[index]["track"]
+                if track is not None:
+                    found_tracks.add(track["id"])
 
         # The workers share one iterator, so each finished lookup starts the next proposal and
         # a slow lookup never holds back the ones after it. With return_exceptions, gather waits
@@ -727,13 +772,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         for result in results:
             if isinstance(result, BaseException):
                 raise result
-
-        # Lookups finish out of order, so a proposal still running when the playlist filled can
-        # be found after a later one. Keeping the first found in Gemini's order handles that.
-        in_order = [checked[index] for index in sorted(checked)]
-        songs = [song for song in in_order if song["status"] == "found"][:size]
-        missed = [song for song in in_order if song["status"] != "found"]
-        return songs, missed
+        if abandoned:
+            raise cancelled("description")
+        return playlist_and_misses(checked, size)
 
     @app.post("/api/describe", response_model=None)
     async def describe(request: Request, body: Description) -> DescribeResult:
@@ -764,9 +805,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         proposals = await ask_gemini(request, started, "description", [prompt], SongProposals)
         songs = [song for song in proposals.songs if song.artist.strip() and song.title.strip()]
-        if await request.is_disconnected():
-            raise cancelled("description")
-        found, missed = await resolve_songs(started, session, songs[:count], body.size)
+        found, missed = await resolve_songs(request, started, session, songs[:count], body.size)
         return {"songs": found, "missed": missed}
 
     @app.post("/api/playlists", response_model=None)

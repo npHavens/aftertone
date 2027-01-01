@@ -1,10 +1,10 @@
 'use client';
 import { useId, useState } from 'react';
+import type { DescribedSize } from '@/types';
 
-// Mirror the Description model in backend/app/main.py: its length limit and DescribedSize.
+// Mirrors the Description model's limit in backend/app/main.py.
 const maxLength = 300;
-export const describedSizes = [15, 25, 50] as const;
-type DescribedSize = (typeof describedSizes)[number];
+const describedSizes: DescribedSize[] = [15, 25, 50];
 
 interface DescribeFormProps {
   connected: boolean;

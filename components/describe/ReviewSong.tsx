@@ -13,7 +13,9 @@ interface ReviewSongProps {
   repeated: boolean;
   locked: boolean;
   // A missed suggestion the user just added remounts in the playlist; focus follows it there.
+  // onFocused tells the page it has, so a later remount of the list doesn't take focus again.
   focusOnMount?: boolean;
+  onFocused?: () => void;
   onChoose: (track: ProviderTrack) => void;
   onRemove: () => void;
 }
@@ -33,6 +35,7 @@ export function ReviewSong({
   repeated,
   locked,
   focusOnMount = false,
+  onFocused,
   onChoose,
   onRemove,
 }: ReviewSongProps) {
@@ -40,12 +43,11 @@ export function ReviewSong({
   const searchId = useId();
   const searchButton = useRef<HTMLButtonElement>(null);
 
-  // Read once, so a later render of the same row never pulls focus back.
-  const focusWhenMounted = useRef(focusOnMount);
-
   useEffect(() => {
-    if (focusWhenMounted.current) searchButton.current?.focus();
-  }, []);
+    if (!focusOnMount) return;
+    searchButton.current?.focus();
+    onFocused?.();
+  }, [focusOnMount, onFocused]);
 
   const { proposal, track } = song;
   // A found song shows the catalog's own title and artist, which is what will be added.

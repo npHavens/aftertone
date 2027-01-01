@@ -20,6 +20,7 @@ import { api, ApiError, errorMessage } from '@/lib/api';
 import { describedTrackIds, repeatedSongIds, selectedTrackIds } from '@/lib/playlist-selection';
 import { usePublishOperation } from '@/hooks/usePublishOperation';
 import type { DraftSong } from '@/types';
+import type { DescribeSummary } from '@/hooks/useDescribedSongs';
 import { PublishResult } from '@/components/playlist/PublishResult';
 
 type MusicKitInstance = { authorize: () => Promise<string>; unauthorize: () => Promise<void> };
@@ -54,13 +55,18 @@ function describedHelp(
   return 'Your songs, in this order. Ready when you are.';
 }
 
-// How the review explains the list, when the catalog missed some of Gemini's suggestions.
-function shortListNote(found: number, size: number, service: string): string | null {
-  if (found >= size) return null;
-  if (!found)
-    return `None of Gemini’s suggestions were on ${service}. Search for one below, or describe it differently.`;
+// Why a description came back with fewer songs than asked for, from what its lookups found.
+function shortListNote(summary: DescribeSummary | null, service: string): string | null {
+  if (!summary || summary.found >= summary.size) return null;
+  const reasons: string[] = [];
+  if (summary.notFound) reasons.push(`Some of Gemini’s suggestions weren’t on ${service}.`);
+  if (summary.unchecked) reasons.push(`Some couldn’t be checked on ${service} right now.`);
+  // With nothing missed, every suggestion was found: Gemini just suggested fewer.
+  if (!reasons.length) reasons.push('Gemini suggested fewer songs than that.');
 
-  return `Found ${found} of the ${size} songs you asked for. Gemini suggested more, but ${service} didn’t have them.`;
+  return [`Found ${summary.found} of the ${summary.size} songs you asked for.`, ...reasons].join(
+    ' ',
+  );
 }
 
 function missedSummary(missed: DraftSong[], service: string): string {
@@ -122,12 +128,15 @@ export default function Home() {
     ? (JSON.parse(publisher.pending.body) as { name: string; trackIds: string[] })
     : null;
 
-  // Every song or album shown is in the playlist, so each must be resolved or removed first.
+  // Every album, and every song in the playlist, must be resolved or removed first. A
+  // description whose suggestions all missed still needs a song found.
   const unresolved = fromDescription
-    ? describer.describing || toFix > 0
+    ? describer.describing || toFix > 0 || !describer.songs.length
     : scanner.items.some((item) => item.status !== 'confirmed');
 
-  const hasDraft = fromDescription ? !!describer.songs.length : !!scanner.items.length;
+  // Missed suggestions alone still make a review to finish.
+  const hasDescribed = !!describer.songs.length || !!describer.missed.length;
+  const hasDraft = fromDescription ? hasDescribed : !!scanner.items.length;
   const mixReady = fromDescription ? !!trackIds.length : !!albums.length;
   const service = session?.service === 'apple-music' ? 'Apple Music' : 'Spotify';
 
@@ -191,7 +200,7 @@ export default function Home() {
 
   async function disconnect() {
     if (
-      (scanner.items.length || describer.songs.length) &&
+      (scanner.items.length || hasDescribed) &&
       !window.confirm(
         'Disconnect and clear your albums and songs? Your playlist name will be kept.',
       )
@@ -454,14 +463,14 @@ export default function Home() {
                   available={!!session?.capabilities.recognition}
                   locked={locked}
                   describing={describer.describing}
-                  described={!!describer.songs.length || !!describer.missed.length}
+                  described={hasDescribed}
                   error={describer.error}
                   onDescribe={(description, size) => void describer.describe(description, size)}
                   onCancel={describer.cancel}
                 />
               </div>
             </section>
-            {fromDescription && (!!describer.songs.length || !!describer.missed.length) && (
+            {fromDescription && hasDescribed && (
               <section className="review-section">
                 <div className="section-heading">
                   <h2>
@@ -470,7 +479,7 @@ export default function Home() {
                   <span>{describer.songs.length} songs</span>
                 </div>
                 <p className="helper">
-                  {shortListNote(describer.songs.length, describer.size, service) ??
+                  {shortListNote(describer.summary, service) ??
                     'Gemini suggested these from your description, and each one is on ' +
                       `${service}. Remove anything that doesn’t fit.`}
                 </p>
@@ -485,6 +494,7 @@ export default function Home() {
                         repeated={repeated.has(song.id)}
                         locked={locked}
                         focusOnMount={song.id === addedSongId}
+                        onFocused={() => setAddedSongId(null)}
                         onChoose={(track) => describer.choose(song.id, track)}
                         onRemove={() => describer.remove(song.id)}
                       />

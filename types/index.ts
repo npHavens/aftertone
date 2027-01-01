@@ -81,6 +81,9 @@ export type DescribedSong = { proposal: { artist: string; title: string } } & (
   { status: 'found'; track: ProviderTrack } | { status: 'not_found' | 'lookup_failed'; track: null }
 );
 
+// Mirrors DescribedSize in backend/app/main.py: the playlist sizes a user can ask for.
+export type DescribedSize = 15 | 25 | 50;
+
 // Mirrors DescribeResult in backend/app/main.py: the first songs found, up to the size asked
 // for, and the checked suggestions that weren't found or couldn't be checked.
 export interface DescribeResult {

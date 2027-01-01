@@ -1792,10 +1792,12 @@ def numbered_songs(count):
     )
 
 
-def numbered_catalog(missing=(), delay=0.0):
+def numbered_catalog(missing=(), delay=0.0, slow=(), statuses=None, same_track=None):
     """Answer each search for "Artist n Song n" with that song, except the missing numbers.
 
-    Records each search's number, and the most searches in flight at once.
+    Each search takes delay seconds, or 0.2 for slow numbers. A number in statuses gets that
+    HTTP status at once instead. A number in same_track is answered with the track of the
+    number it maps to. Records each search's number, and the most searches in flight at once.
     """
     searched = []
     in_flight = {"now": 0, "most": 0}
@@ -1803,18 +1805,25 @@ def numbered_catalog(missing=(), delay=0.0):
     async def upstream(request):
         number = int(request.url.params["q"].rsplit(" ", 1)[1])
         searched.append(number)
+        if statuses and number in statuses:
+            return httpx.Response(statuses[number])
         in_flight["now"] += 1
         in_flight["most"] = max(in_flight["most"], in_flight["now"])
-        await asyncio.sleep(delay)
+        await asyncio.sleep(0.2 if number in slow else delay)
         in_flight["now"] -= 1
+        track_id = "id" + str((same_track or {}).get(number, number))
         items = (
             []
             if number in missing
-            else [spotify_track(f"id{number}", f"Artist {number}", f"Song {number}")]
+            else [spotify_track(track_id, f"Artist {number}", f"Song {number}")]
         )
         return httpx.Response(200, json={"tracks": {"items": items}})
 
     return upstream, searched, in_flight
+
+
+def use_catalog(client, upstream):
+    client.app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
 
 
 def track_ids(songs):
@@ -1903,18 +1912,93 @@ def test_the_first_songs_found_fill_the_playlist_in_gemini_order(recognition):
     songs.insert(1, {"artist": " ", "title": "No artist"})
     model.reply = json.dumps({"songs": songs})
     upstream, searched, _ = numbered_catalog(missing={2, 5})
-    client.app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    use_catalog(client, upstream)
     result = describe(client).json()
     assert track_ids(result["songs"]) == ["id" + str(n) for n in range(17) if n not in {2, 5}]
     assert [song["proposal"]["title"] for song in result["missed"]] == ["Song 2", "Song 5"]
     assert {song["status"] for song in result["missed"]} == {"not_found"}
+    assert 17 <= len(searched) < 17 + SONG_LOOKUPS
+
+
+def test_a_slow_earlier_proposal_keeps_its_place_in_the_playlist(recognition):
+    client, model = recognition
+    model.reply = numbered_songs(25)
+    upstream, searched, _ = numbered_catalog(delay=0.005, slow={2})
+    use_catalog(client, upstream)
+    result = describe(client).json()
+    # Song 15 was found while song 2 was still running, so it fell off the end when song 2 came in.
+    assert 15 in searched
+    assert track_ids(result["songs"]) == ["id" + str(n) for n in range(15)]
+
+
+def test_a_repeated_track_doesnt_take_a_place_in_the_playlist(recognition):
+    client, model = recognition
+    model.reply = numbered_songs(25)
+    upstream, _, _ = numbered_catalog(same_track={3: 1})
+    use_catalog(client, upstream)
+    result = describe(client).json()
+    assert track_ids(result["songs"]) == ["id" + str(n) for n in range(16) if n != 3]
+    assert result["missed"] == []
+
+
+def test_proposals_past_the_size_s_count_are_never_looked_up(recognition):
+    client, model = recognition
+    model.reply = numbered_songs(30)
+    upstream, searched, _ = numbered_catalog(missing=set(range(30)))
+    use_catalog(client, upstream)
+    result = describe(client).json()
+    assert sorted(searched) == list(range(25))
+    assert len(result["missed"]) == 25
+
+
+def test_no_lookup_starts_after_an_authorization_failure(recognition):
+    client, model = recognition
+    model.reply = numbered_songs(25)
+    upstream, searched, _ = numbered_catalog(delay=0.01, statuses={0: 401})
+    use_catalog(client, upstream)
+    response = describe(client)
+    assert response.status_code == 401
+    assert response.json()["code"] == "provider_authorization"
+    assert 0 in searched
+    assert len(searched) <= SONG_LOOKUPS
+
+
+def test_a_rate_limit_stops_the_remaining_lookups(recognition):
+    client, model = recognition
+    model.reply = numbered_songs(25)
+    upstream, searched, _ = numbered_catalog(delay=0.01, statuses={0: 429})
+    use_catalog(client, upstream)
+    result = describe(client).json()
+    # Only lookups already running finish; the rest are listed as not checked, unsent.
+    assert len(searched) <= SONG_LOOKUPS
+    assert track_ids(result["songs"]) == ["id" + str(n) for n in sorted(searched) if n]
+    missed = [int(song["proposal"]["title"].split()[1]) for song in result["missed"]]
+    assert missed == [n for n in range(25) if n == 0 or n not in searched]
+    assert {song["status"] for song in result["missed"]} == {"lookup_failed"}
+
+
+def test_leaving_during_the_lookups_stops_new_ones(recognition, monkeypatch):
+    client, model = recognition
+    model.reply = numbered_songs(25)
+    upstream, searched, _ = numbered_catalog(delay=0.01)
+    use_catalog(client, upstream)
+
+    async def is_disconnected(self):
+        # The user leaves once five lookups have been sent.
+        return len(searched) >= 5
+
+    monkeypatch.setattr(Request, "is_disconnected", is_disconnected)
+    response = describe(client)
+    assert response.status_code == 499
+    assert response.json()["message"] == "Description was cancelled."
+    assert 5 <= len(searched) < 5 + SONG_LOOKUPS
 
 
 def test_lookups_stop_once_the_playlist_is_full(recognition):
     client, model = recognition
     model.reply = numbered_songs(25)
     upstream, searched, _ = numbered_catalog(delay=0.01)
-    client.app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    use_catalog(client, upstream)
     result = describe(client).json()
     assert track_ids(result["songs"]) == ["id" + str(n) for n in range(15)]
     assert result["missed"] == []
@@ -1927,7 +2011,7 @@ def test_every_proposal_is_checked_when_too_few_are_found(recognition):
     client, model = recognition
     model.reply = numbered_songs(25)
     upstream, searched, _ = numbered_catalog(missing=set(range(1, 25, 2)))
-    client.app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    use_catalog(client, upstream)
     result = describe(client).json()
     assert track_ids(result["songs"]) == ["id" + str(n) for n in range(0, 25, 2)]
     assert [song["proposal"]["title"] for song in result["missed"]] == [
@@ -1940,7 +2024,7 @@ def test_no_more_than_four_lookups_run_at_once(recognition):
     client, model = recognition
     model.reply = numbered_songs(40)
     upstream, searched, in_flight = numbered_catalog(missing=set(range(0, 40, 3)), delay=0.02)
-    client.app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    use_catalog(client, upstream)
     result = describe(client, size=25).json()
     assert len(result["songs"]) == 25
     assert in_flight["most"] == SONG_LOOKUPS
@@ -2022,8 +2106,10 @@ def test_a_rate_limited_lookup_is_unchecked_not_missing(recognition):
     client, model = recognition
     model.reply = PROPOSALS
 
-    def upstream(request):
+    async def upstream(request):
         if "Hey Jude" in request.url.params["q"]:
+            # Late enough that the other lookup is already running, so it still finishes.
+            await asyncio.sleep(0.02)
             return httpx.Response(429)
         track = spotify_track("sunshine", "Bill Withers", "Ain't No Sunshine")
         return httpx.Response(200, json={"tracks": {"items": [track]}})

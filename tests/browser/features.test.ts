@@ -1305,7 +1305,14 @@ for (const service of ['spotify', 'apple-music']) {
         { description: 'Songs for a rainy Sunday morning', size: 25 },
       ]);
 
-      await page.getByText(`Found 2 of the 25 songs you asked for.`).waitFor();
+      const note = page.getByText('Found 2 of the 25 songs you asked for.');
+      await note.waitFor();
+
+      assert.equal(
+        await note.textContent(),
+        `Found 2 of the 25 songs you asked for. Some of Gemini’s suggestions weren’t on ${label}.`,
+      );
+
       // The missed suggestion waits, collapsed, outside the playlist.
       const missed = page.locator('.missed-songs');
       await missed.getByText(`1 suggestion wasn’t on ${label}`).waitFor();
@@ -1315,6 +1322,8 @@ for (const service of ['spotify', 'apple-music']) {
       const publish = page.getByRole('button', { name: 'Make my playlist' });
       assert.equal(await publish.isEnabled(), true);
       await page.getByRole('button', { name: 'Remove Evening song' }).click();
+      // The note reports what the description found, not what the user kept.
+      assert.match((await note.textContent()) ?? '', /^Found 2 of the 25 songs/);
       await publish.click();
       await page.getByRole('heading', { name: 'Back in rotation.' }).waitFor();
       assert.deepEqual(publishes, [['song1']]);
@@ -1356,6 +1365,14 @@ test('a missed suggestion can be found by search and joins the end of the playli
       await page.evaluate(() => document.activeElement?.getAttribute('aria-label')),
       'Find another match for Found song',
     );
+
+    // Leaving the tab and coming back remounts the list; the added song doesn't take focus again.
+    const describeTab = page.getByRole('tab', { name: 'Describe' });
+    await describeTab.focus();
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.press('ArrowRight');
+    await page.getByText('Found song').waitFor();
+    assert.equal(await describeTab.evaluate((tab) => tab === document.activeElement), true);
 
     await page.getByRole('button', { name: 'Make my playlist' }).click();
     await page.getByRole('heading', { name: 'Back in rotation.' }).waitFor();
@@ -1441,6 +1458,13 @@ test('a suggestion the catalog could not check says so and can be searched for',
   try {
     await describe(page);
     await page.getByText('1 suggestion wasn’t found on Spotify or couldn’t be checked').waitFor();
+
+    await page
+      .getByText(
+        'Found 1 of the 15 songs you asked for. Some couldn’t be checked on Spotify right now.',
+      )
+      .waitFor();
+
     await showMissed(page);
     await page.getByText('Couldn’t check Spotify right now').waitFor();
     assert.equal(await page.getByText('Not found on Spotify').count(), 0);
@@ -1452,6 +1476,29 @@ test('a suggestion the catalog could not check says so and can be searched for',
     await publish.click();
     await page.getByRole('heading', { name: 'Back in rotation.' }).waitFor();
     assert.deepEqual(publishes, [['song1', 'found1']]);
+  } finally {
+    await context.close();
+  }
+});
+
+test('a description whose suggestions all missed is still a review to finish', async () => {
+  const { page, context } = await connectionPage(async (route, path) => {
+    if (path !== '/api/describe') return false;
+    await route.fulfill({ json: { songs: [], missed: describedSongs().missed } });
+
+    return true;
+  }, 'spotify');
+
+  try {
+    await describe(page);
+    await page.getByText('Found 0 of the 15 songs you asked for.').waitFor();
+    const steps = page.getByRole('navigation', { name: 'Playlist creation steps' });
+    assert.equal(await steps.locator('.step.active').textContent(), '03Review matches');
+    // Disconnecting would clear the missed suggestions, so it asks first.
+    page.once('dialog', (dialog) => void dialog.dismiss());
+    await page.getByRole('button', { name: 'Disconnect' }).click();
+    await page.locator('.missed-songs summary').waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Connect Spotify' }).count(), 0);
   } finally {
     await context.close();
   }

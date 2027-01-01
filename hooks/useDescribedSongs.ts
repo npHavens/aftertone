@@ -1,17 +1,39 @@
 'use client';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { api, errorMessage } from '@/lib/api';
-import type { DescribedSong, DescribeResult, DraftSong, ProviderTrack } from '@/types';
+import type {
+  DescribedSize,
+  DescribedSong,
+  DescribeResult,
+  DraftSong,
+  ProviderTrack,
+} from '@/types';
 
-// The songs in the playlist, the suggestions the catalog missed, and the size that was asked
-// for, kept together so a song moves between the lists in one update.
+// What the last description found, for explaining a short playlist. It keeps the response's
+// counts while the user removes songs or adds missed ones.
+export interface DescribeSummary {
+  size: DescribedSize;
+  found: number;
+  notFound: boolean;
+  unchecked: boolean;
+}
+
+// The songs in the playlist and the suggestions the catalog missed, kept together so a song
+// moves between the lists in one update.
 interface Described {
   songs: DraftSong[];
   missed: DraftSong[];
-  size: number;
+  summary: DescribeSummary | null;
 }
 
-const empty: Described = { songs: [], missed: [], size: 0 };
+const empty: Described = { songs: [], missed: [], summary: null };
+
+const summarize = (result: DescribeResult, size: DescribedSize): DescribeSummary => ({
+  size,
+  found: result.songs.length,
+  notFound: result.missed.some((song) => song.status === 'not_found'),
+  unchecked: result.missed.some((song) => song.status === 'lookup_failed'),
+});
 
 const withIds = (songs: DescribedSong[]): DraftSong[] =>
   songs.map((song) => ({ ...song, id: crypto.randomUUID() }));
@@ -38,7 +60,7 @@ export function useDescribedSongs(csrf: string | undefined, sessionIdentity: str
   useLayoutEffect(() => () => reset(), [sessionIdentity, reset]);
 
   // The current songs stay until new suggestions arrive, so a failed request loses nothing.
-  async function describe(description: string, size: number) {
+  async function describe(description: string, size: DescribedSize) {
     cancel();
     const controller = new AbortController();
     request.current = controller;
@@ -57,7 +79,11 @@ export function useDescribedSongs(csrf: string | undefined, sessionIdentity: str
       );
 
       if (!controller.signal.aborted)
-        setDescribed({ songs: withIds(result.songs), missed: withIds(result.missed), size });
+        setDescribed({
+          songs: withIds(result.songs),
+          missed: withIds(result.missed),
+          summary: summarize(result, size),
+        });
     } catch (error) {
       if (!controller.signal.aborted) setError(errorMessage(error));
     } finally {
@@ -98,7 +124,7 @@ export function useDescribedSongs(csrf: string | undefined, sessionIdentity: str
   return {
     songs: described.songs,
     missed: described.missed,
-    size: described.size,
+    summary: described.summary,
     describing,
     error,
     describe,
