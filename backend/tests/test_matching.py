@@ -53,6 +53,8 @@ from app.matching import recording_match
         # Apple Music credits collaborations with "&" and "feat.".
         (("Lil Nas X", "Old Town Road"), ("Lil Nas X & Billy Ray Cyrus", "Old Town Road")),
         (("Daft Punk", "Get Lucky"), ("Daft Punk feat. Pharrell Williams", "Get Lucky")),
+        # Several release notes, each after its own " - ".
+        (("The Beatles", "Hey Jude"), ("The Beatles", "Hey Jude - Mono - 2015 Remaster")),
         # A version note on the proposed title doesn't matter either.
         (("The Beatles", "Hey Jude (Remastered)"), ("The Beatles", "Hey Jude")),
         # Brackets at the start of a title are part of it.
@@ -74,6 +76,10 @@ def test_the_same_song_matches(proposal, track):
         (("Toto", "Africa"), ("Toto", "Africa - Live 1991")),
         (("Toto", "Africa"), ("Toto", "Africa - Live in Tokyo, 1980")),
         (("Toto", "Africa"), ("Toto", "Africa (Live Version)")),
+        (("Toto", "Africa"), ("Toto", "Africa - Live, 1985")),
+        (("Toto", "Africa"), ("Toto", "Africa - Live with the London Symphony Orchestra")),
+        (("Toto", "Africa"), ("Toto", "Africa - Live / 2011 Remaster")),
+        (("Toto", "Africa"), ("Toto", "Africa - Live - 2009 Remaster")),
         # Release notes around the Live note don't matter.
         (("Toto", "Africa"), ("Toto", "Africa (Live) - 2009 Remaster")),
         (("Toto", "Africa (Remastered)"), ("Toto", "Africa - Live")),
@@ -87,12 +93,21 @@ def test_a_live_recording_of_the_song_is_a_live_match(proposal, track):
     ("proposal", "track"),
     [
         (("Toto", "Africa - Live"), ("Toto", "Africa - Live")),
-        # Any live recording answers a proposal for one.
+        # A proposal that doesn't say which performance takes any.
         (("Toto", "Africa (Live)"), ("Toto", "Africa - Live at Wembley")),
+        (("Toto", "Africa (Live Version)"), ("Toto", "Africa - Live in Tokyo")),
+        # A proposal for one performance matches it.
+        (("Toto", "Africa (Live at Wembley)"), ("Toto", "Africa - Live at Wembley")),
     ],
 )
 def test_a_proposed_live_recording_matches_a_live_track(proposal, track):
     assert recording_match(*proposal, *track) == "same"
+
+
+def test_another_performance_is_only_a_live_match_for_a_proposed_one():
+    assert recording_match(
+        "Toto", "Africa (Live at Wembley)", "Toto", "Africa - Live in Tokyo"
+    ) == ("live")
 
 
 def test_a_proposed_live_recording_doesnt_match_the_studio_one():
@@ -123,6 +138,10 @@ def test_a_title_that_starts_with_live_is_not_a_live_note():
         (("Toto", "Africa"), ("Toto", "Africa - Demo")),
         (("Toto", "Africa"), ("Toto", "Africa (Live Demo)")),
         (("Toto", "Africa"), ("Toto", "Africa - Live Acoustic")),
+        (("Toto", "Africa"), ("Toto", "Africa (Live 1982 Acoustic)")),
+        (("Toto", "Africa"), ("Toto", "Africa - Live at Wembley - Demo")),
+        (("Toto", "Africa"), ("Toto", "Africa - Live in Tokyo - Instrumental")),
+        (("Toto", "Africa"), ("Toto", "Africa (Live Unplugged)")),
         (("Toto", "Africa"), ("Toto", "Africa (Instrumental)")),
         (("Toto", "Africa"), ("Toto", "Africa - Acoustic")),
         (("Toto", "Africa"), ("Toto", "Africa (Karaoke Version)")),

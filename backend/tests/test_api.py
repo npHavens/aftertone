@@ -1826,6 +1826,15 @@ def use_catalog(client, upstream):
     client.app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
 
 
+def search_results(*tracks):
+    """Answer every song search with these Spotify tracks, in this order."""
+
+    def upstream(request):
+        return httpx.Response(200, json={"tracks": {"items": list(tracks)}})
+
+    return upstream
+
+
 def track_ids(songs):
     return [song["track"]["id"] for song in songs]
 
@@ -2105,15 +2114,6 @@ def test_a_failed_lookup_leaves_only_that_song_unresolved(recognition):
 AFRICA = '{"songs": [{"artist": "Toto", "title": "Africa"}]}'
 
 
-def search_results(*tracks):
-    """Answer every song search with these Spotify tracks, in this order."""
-
-    def upstream(request):
-        return httpx.Response(200, json={"tracks": {"items": list(tracks)}})
-
-    return upstream
-
-
 @pytest.mark.parametrize(
     "title", ["Africa - Live", "Africa (Live at Wembley)", "Africa (Live) - 2009 Remaster"]
 )
@@ -2133,6 +2133,24 @@ def test_the_studio_recording_is_chosen_over_a_live_one(recognition):
     studio = spotify_track("studio", "Toto", "Africa")
     use_catalog(client, search_results(live, studio))
     assert track_ids(describe(client).json()["songs"]) == ["studio"]
+
+
+def test_the_first_live_recording_is_chosen_when_there_are_several(recognition):
+    client, model = recognition
+    model.reply = AFRICA
+    tokyo = spotify_track("tokyo", "Toto", "Africa - Live in Tokyo")
+    wembley = spotify_track("wembley", "Toto", "Africa - Live at Wembley")
+    use_catalog(client, search_results(tokyo, wembley))
+    assert track_ids(describe(client).json()["songs"]) == ["tokyo"]
+
+
+def test_a_proposed_performance_is_chosen_over_an_earlier_one(recognition):
+    client, model = recognition
+    model.reply = '{"songs": [{"artist": "Toto", "title": "Africa (Live at Wembley)"}]}'
+    tokyo = spotify_track("tokyo", "Toto", "Africa - Live in Tokyo")
+    wembley = spotify_track("wembley", "Toto", "Africa - Live at Wembley")
+    use_catalog(client, search_results(tokyo, wembley))
+    assert track_ids(describe(client).json()["songs"]) == ["wembley"]
 
 
 def test_a_proposed_live_recording_is_chosen_over_the_studio_one(recognition):
