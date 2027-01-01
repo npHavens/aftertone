@@ -81,6 +81,13 @@ export type DescribedSong = { proposal: { artist: string; title: string } } & (
   { status: 'found'; track: ProviderTrack } | { status: 'not_found' | 'lookup_failed'; track: null }
 );
 
+// Mirrors DescribeResult in backend/app/main.py: the first songs found, up to the size asked
+// for, and the checked suggestions that weren't found or couldn't be checked.
+export interface DescribeResult {
+  songs: DescribedSong[];
+  missed: DescribedSong[];
+}
+
 // A described song in the playlist being reviewed. The user can find a track or remove it.
 export type DraftSong = DescribedSong & { id: string };
 
