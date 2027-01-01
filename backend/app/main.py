@@ -67,9 +67,11 @@ SONG_LOOKUP_TIMEOUT_SECONDS = 8
 # timeout is cut to the time left, so describing answers inside the frontend proxy's 120-second
 # limit. A lookup that can't start in time is reported as lookup_failed.
 DESCRIBE_TIME_LIMIT_SECONDS = 105
-# Seconds to pause every lookup after each rate limit that doesn't say how long to wait, as Apple
-# Music's don't. The refused lookups are sent again after the pause. A rate limit after the last
-# pause stops the lookups.
+# Seconds to pause every lookup after a rate limit that doesn't say how long to wait, as Apple
+# Music's don't; one that does is waited out for that long instead. The refused lookups are sent
+# again after the pause. Each rate limit uses up one pause, whether or not it said how long, so a
+# service that keeps refusing is asked only so many times. A rate limit after the last pause
+# stops the lookups.
 RATE_LIMIT_PAUSES = (5, 10, 20)
 # The longest wait a rate limit can ask for and still be waited out. A longer one, such as the
 # hours Spotify asks for once an app's quota is used up, stops the lookups at once, and the
@@ -771,14 +773,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         rate_limit: Problem | None = None
 
         def pause_for(problem: Problem) -> float | None:
-            # The wait a rate limit asks for, or the next of RATE_LIMIT_PAUSES when it doesn't
-            # say. None stops the lookups: the pauses are used up, or the wait is too long to
-            # spend here or wouldn't end before the time limit.
-            wait = problem.retry_after
-            if wait is None:
-                wait = next(pauses, None)
+            # Uses up the next of RATE_LIMIT_PAUSES and returns the wait: the one the rate limit
+            # asked for, or else that pause. None stops the lookups: the pauses are used up, the
+            # wait is too long to spend here, or it wouldn't leave time for a lookup after it.
+            pause = next(pauses, None)
+            if pause is None:
+                return None
+            wait = pause if problem.retry_after is None else problem.retry_after
             time_left = started + DESCRIBE_TIME_LIMIT_SECONDS - time.monotonic()
-            if wait is None or wait > LONGEST_RATE_LIMIT_WAIT_SECONDS or wait >= time_left:
+            if (
+                wait > LONGEST_RATE_LIMIT_WAIT_SECONDS
+                or wait + SONG_LOOKUP_TIMEOUT_SECONDS > time_left
+            ):
                 return None
             return wait
 
@@ -789,7 +795,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return await look_up(song)
             except Problem as problem:
                 # A lookup sent before the current pause ends was refused in the same burst as
-                # the one that started it, so it's sent again after that pause without another.
+                # the one that started it, so it's sent again after that pause without using up
+                # another.
                 if problem.code == "rate_limited" and rate_limit is None and sent_at >= resume_at:
                     wait = pause_for(problem)
                     if wait is None:
@@ -800,28 +807,55 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except Exception as error:
                 return error
 
-        def waited_out(result: ProviderTrack | BaseException | None) -> bool:
-            # A rate limit that didn't stop the lookups: its song is looked up again.
-            return (
-                isinstance(result, Problem) and result.code == "rate_limited" and rate_limit is None
-            )
+        async def may_send() -> bool:
+            # Waits out any pause, then says whether a lookup may start: not once the list is
+            # full, a lookup has failed the description or the user has left. Nothing is awaited
+            # between the last check and the caller's lookup, so none starts during a pause that
+            # another worker began while this one waited.
+            nonlocal abandoned
+            while True:
+                while (delay := resume_at - time.monotonic()) > 0:
+                    await asyncio.sleep(delay)
+                if await request.is_disconnected():
+                    abandoned = True
+                if len(found_tracks) >= size or failed or abandoned:
+                    return False
+                if resume_at <= time.monotonic():
+                    return True
+
+        async def answer(
+            song: SongProposal,
+        ) -> tuple[ProviderTrack | BaseException | None, bool] | None:
+            # Looks song up, sending it again after each rate limit that's waited out. Returns
+            # its result and whether it went unsent because a rate limit had stopped the
+            # lookups, or None if the lookups stopped before it was sent. A song that was sent
+            # and refused keeps its own refusal when they stop, so it's listed as lookup_failed,
+            # neither dropped nor counted as unsent.
+            refusal: Problem | None = None
+            while True:
+                if not await may_send():
+                    return None if refusal is None else (refusal, False)
+                # Once a rate limit has stopped the lookups, the rest aren't sent, so they don't
+                # extend it. They get its Problem and are listed as not checked.
+                if rate_limit is not None:
+                    return (rate_limit, True) if refusal is None else (refusal, False)
+                result = await check(song)
+                if (
+                    isinstance(result, Problem)
+                    and result.code == "rate_limited"
+                    and rate_limit is None
+                ):
+                    refusal = result
+                    continue
+                return result, False
 
         async def worker() -> None:
-            nonlocal failed, abandoned
+            nonlocal failed
             for index, song in upcoming:
-                while True:
-                    if len(found_tracks) >= size or failed or abandoned:
-                        return
-                    await asyncio.sleep(max(0.0, resume_at - time.monotonic()))
-                    if await request.is_disconnected():
-                        abandoned = True
-                        return
-                    # Once a rate limit has stopped the lookups, the rest aren't sent, so they
-                    # don't extend it. They get its Problem and are listed as not checked.
-                    unsent = rate_limit is not None
-                    result = rate_limit if unsent else await check(song)
-                    if not waited_out(result):
-                        break
+                answered = await answer(song)
+                if answered is None:
+                    return
+                result, unsent = answered
                 try:
                     checked[index] = outcome(song, result)
                 except Exception:

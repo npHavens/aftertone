@@ -31,6 +31,10 @@ NOW = datetime(2026, 10, 21, 7, 27, 30, tzinfo=UTC)
         ("soon", None),
         ("-5", None),
         ("Wed, 99 Foo 2026 99:99:99 GMT", None),
+        # Not ASCII digits, though str.isdigit() accepts it.
+        ("²", None),
+        # Too many digits to be a real wait; float() would make it inf.
+        ("9" * 400, None),
     ],
 )
 def test_retry_after_says_how_many_seconds_to_wait(value, seconds):

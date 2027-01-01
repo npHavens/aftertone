@@ -2044,13 +2044,79 @@ def test_each_new_rate_limit_takes_the_next_pause_until_none_are_left(recognitio
 def test_a_rate_limit_that_asks_for_a_short_wait_gets_it(recognition, monkeypatch):
     client, model = recognition
     model.reply = numbered_songs(25)
-    # The service's own wait is used instead of RATE_LIMIT_PAUSES.
-    monkeypatch.setattr("app.main.RATE_LIMIT_PAUSES", ())
+    # The service's own wait is used instead of the pause, which would outlast the test.
+    monkeypatch.setattr("app.main.RATE_LIMIT_PAUSES", (60,))
     upstream, searched, refused = refusing_first(1, headers={"Retry-After": "0"})
     use_catalog(client, upstream)
+    started = time.monotonic()
     result = describe(client).json()
+    assert time.monotonic() - started < 5
     assert track_ids(result["songs"]) == ["id" + str(n) for n in range(15)]
     assert result["rateLimited"] is False
+
+
+def test_a_service_that_keeps_asking_for_no_wait_is_asked_only_so_many_times(
+    recognition, monkeypatch
+):
+    client, model = recognition
+    model.reply = numbered_songs(25)
+    # Each stated wait uses up a pause too, so after two the third rate limit stops the lookups
+    # instead of sending searches back to back until the time limit.
+    monkeypatch.setattr("app.main.RATE_LIMIT_PAUSES", (60, 60))
+    upstream, searched, refused = refusing_first(1000, headers={"Retry-After": "0"})
+    use_catalog(client, upstream)
+    started = time.monotonic()
+    result = describe(client).json()
+    assert time.monotonic() - started < 5
+    assert SONG_LOOKUPS < len(refused) <= 3 * SONG_LOOKUPS
+    assert result["rateLimited"] is True
+    assert result["retryAfter"] == 0
+
+
+def test_a_song_refused_while_the_list_fills_is_still_listed(recognition, monkeypatch):
+    client, model = recognition
+    model.reply = numbered_songs(25)
+    monkeypatch.setattr("app.main.RATE_LIMIT_PAUSES", (0.05,))
+    catalog, searched, _ = numbered_catalog(delay=0.01)
+
+    async def upstream(request):
+        if request.url.params["q"].rsplit(" ", 1)[1] == "14":
+            # Refused only once later songs have filled the list, so it's never sent again.
+            await asyncio.sleep(0.2)
+            return httpx.Response(429)
+        return await catalog(request)
+
+    use_catalog(client, upstream)
+    result = describe(client).json()
+    assert track_ids(result["songs"]) == ["id" + str(n) for n in [*range(14), 15]]
+    assert {"artist": "Artist 14", "title": "Song 14"} in [
+        song["proposal"] for song in result["missed"] if song["status"] == "lookup_failed"
+    ]
+    assert result["rateLimited"] is False
+
+
+def test_no_lookup_starts_after_a_pause_in_which_the_description_failed(recognition, monkeypatch):
+    client, model = recognition
+    model.reply = numbered_songs(25)
+    monkeypatch.setattr("app.main.RATE_LIMIT_PAUSES", (0.2,))
+    catalog, _, _ = numbered_catalog(delay=0.01)
+    searched = []
+
+    async def upstream(request):
+        number = int(request.url.params["q"].rsplit(" ", 1)[1])
+        searched.append(number)
+        if number == 3:
+            return httpx.Response(429)
+        if number == 1:
+            # Fails the description during the pause the rate limit above started.
+            await asyncio.sleep(0.05)
+            return httpx.Response(401)
+        return await catalog(request)
+
+    use_catalog(client, upstream)
+    response = describe(client)
+    assert response.status_code == 401
+    assert sorted(searched) == [0, 1, 2, 3]
 
 
 def test_a_rate_limit_that_asks_for_hours_stops_at_once_and_says_so(recognition):
@@ -2066,16 +2132,19 @@ def test_a_rate_limit_that_asks_for_hours_stops_at_once_and_says_so(recognition)
     assert result["retryAfter"] == 15005
 
 
-def test_a_pause_that_would_outlast_the_time_limit_stops_the_lookups(recognition, monkeypatch):
+def test_a_pause_that_wouldn_t_leave_time_for_a_lookup_stops_the_lookups(recognition, monkeypatch):
     client, model = recognition
     model.reply = numbered_songs(25)
-    monkeypatch.setattr("app.main.DESCRIBE_TIME_LIMIT_SECONDS", 2)
-    monkeypatch.setattr("app.main.RATE_LIMIT_PAUSES", (5,))
-    upstream, searched, refused = refusing_first(1000)
+    # The pause ends well inside the time limit, but a lookup after it could be cut short and
+    # fail as a timeout, hiding the rate limit from the user.
+    monkeypatch.setattr("app.main.DESCRIBE_TIME_LIMIT_SECONDS", 5)
+    monkeypatch.setattr("app.main.RATE_LIMIT_PAUSES", (0.05,))
+    upstream, searched, refused = refusing_first(SONG_LOOKUPS)
     use_catalog(client, upstream)
     started = time.monotonic()
     result = describe(client).json()
     assert time.monotonic() - started < 2
+    assert result["songs"] == []
     assert result["rateLimited"] is True
 
 

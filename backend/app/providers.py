@@ -157,6 +157,12 @@ def provider_error_detail(response: httpx.Response) -> str:
     return CONTROL_CHARACTERS.sub(" ", detail).strip()[:ERROR_DETAIL_LIMIT]
 
 
+# A Retry-After given in seconds. ASCII digits only, since str.isdigit() also accepts
+# characters such as "²" that float() rejects, and at most 9 of them (about 31 years), since
+# float() turns hundreds of digits into inf, which a JSON response can't carry.
+RETRY_AFTER_SECONDS = re.compile(r"[0-9]{1,9}")
+
+
 def retry_after_seconds(value: str, now: datetime) -> float | None:
     """Return how many seconds a Retry-After header asks to wait, or None if it doesn't say.
 
@@ -164,7 +170,7 @@ def retry_after_seconds(value: str, now: datetime) -> float | None:
     "Wed, 21 Oct 2026 07:28:00 GMT", counted from now. A date already past is 0 seconds. An
     empty or unreadable value is None. Never raises.
     """
-    if value.isdigit():
+    if RETRY_AFTER_SECONDS.fullmatch(value):
         return float(value)
     try:
         when = parsedate_to_datetime(value)
@@ -199,7 +205,7 @@ def log_refusal(method: str, url: str, response: httpx.Response) -> None:
     logged: it only says how long to wait, in seconds or as a date.
     """
     retry_after = response.headers.get("Retry-After", "")
-    unit = " s" if retry_after.isdigit() else ""
+    unit = " s" if RETRY_AFTER_SECONDS.fullmatch(retry_after) else ""
     detail = provider_error_detail(response)
     logger.warning(
         "%s %s refused: %d%s%s",

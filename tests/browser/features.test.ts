@@ -1505,15 +1505,42 @@ test('a rate limit that stopped the lookups says how long the service asked to w
   try {
     await describe(page);
 
+    // Exact, so the note about songs that couldn't be checked is replaced, not added to.
     await page
       .getByText(
         'Found 2 of the 15 songs you asked for. Spotify asked Aftertone to slow down, so the ' +
           'rest couldn’t be checked. Try again in about 4 hours.',
+        { exact: true },
       )
       .waitFor();
 
     await showMissed(page);
     await page.getByText('Couldn’t check Spotify right now').waitFor();
+  } finally {
+    await context.close();
+  }
+});
+
+test('a rate limit that said no wait asks to try again in a little while', async () => {
+  const { page, context } = await fixturePage(async (route, path) => {
+    if (path !== '/api/describe') return false;
+
+    await route.fulfill({ json: { ...describedSongs(), rateLimited: true, retryAfter: null } });
+
+    return true;
+  });
+
+  try {
+    await describe(page);
+
+    await page
+      .getByText(
+        'Found 2 of the 15 songs you asked for. Some of Gemini’s suggestions weren’t on ' +
+          'Spotify. Spotify asked Aftertone to slow down, so the rest couldn’t be checked. Try ' +
+          'again in a little while.',
+        { exact: true },
+      )
+      .waitFor();
   } finally {
     await context.close();
   }
