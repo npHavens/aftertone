@@ -24,14 +24,31 @@ from PIL import Image, ImageOps
 from pydantic import BaseModel, Field, StringConstraints
 from starlette.middleware.base import RequestResponseEndpoint
 
-from .core import Operation, Problem, PublishPayload, RateLimiter, Session, Settings, Store
+from .core import (
+    Connections,
+    OAuthState,
+    Operation,
+    Problem,
+    PublishPayload,
+    RateLimiter,
+    ServiceName,
+    Session,
+    SessionData,
+    Settings,
+    Store,
+    active_service_connected,
+    connected_services,
+    session_scope,
+)
 from .providers import (
     MALFORMED_CATALOG_ERRORS,
     ProviderAlbum,
     Providers,
     ProviderTrack,
     catalog_text,
+    not_connected,
     reading_response,
+    session_expired,
 )
 
 if TYPE_CHECKING:
@@ -376,8 +393,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session: Session | None = getattr(request.state, "session", None) or store.get(
             request.cookies.get(COOKIE)
         )
-        if not session or (authenticated and not session["data"].get("service")):
-            raise Problem("unauthenticated", "Connect your music service to continue.", 401)
+        if not session or (authenticated and not active_service_connected(session["data"])):
+            raise not_connected()
         return session
 
     def cookie(response: Response, raw: str) -> None:
@@ -394,6 +411,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def throttle(session: Session, kind: str, maximum: int) -> None:
         limiter.hit((session["id"], kind), maximum)
 
+    async def rotate_with_connection(
+        session: Session, service: ServiceName, connection: Connections
+    ) -> str:
+        """Connect service, whose credentials connection holds, and return the new cookie value.
+
+        The session is replaced by a new one that keeps its other connections, its publish
+        operations and its scope, with service active. A Spotify token refresh in flight saves
+        to the old session while holding the refresh lock, so this waits for the lock and then
+        reads the session again, carrying the latest tokens over. Raises session_expired() if the
+        session ended meanwhile.
+        """
+        async with providers.refresh_lock:
+            current = store.get_by_id(session["id"])
+            if current is None:
+                raise session_expired()
+            connections = current["data"].get("connections", {}).copy()
+            connections.update(connection)
+            data: SessionData = {
+                "service": service,
+                "connections": connections,
+                "scope": session_scope(current),
+            }
+            raw, _ = store.rotate(current["id"], data)
+        return raw
+
     def connection_return(outcome: str) -> RedirectResponse:
         return RedirectResponse(settings.origin + "/?connection=" + outcome)
 
@@ -406,10 +448,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         caps = settings.capabilities()
         response = JSONResponse(
             {
-                "authenticated": bool(session["data"].get("service")),
+                "authenticated": active_service_connected(session["data"]),
                 "service": session["data"].get("service"),
+                "connected": connected_services(session["data"]),
                 "csrfToken": session["csrf"],
-                "sessionScope": Store.digest("public-scope:" + session["id"]),
+                "sessionScope": session_scope(session),
                 "capabilities": caps,
                 "setupRequired": [name for name, value in caps.items() if not value],
             }
@@ -439,12 +482,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Problem:
             return connection_return("rate_limited")
         verifier, state = secrets.token_urlsafe(64), secrets.token_urlsafe(32)
-        session["data"]["oauth"] = {
-            "state": state,
-            "verifier": verifier,
-            "expires": time.time() + 600,
-        }
-        store.save(session)
+        oauth: OAuthState = {"state": state, "verifier": verifier, "expires": time.time() + 600}
+
+        def remember_sign_in(data: SessionData) -> None:
+            data["oauth"] = oauth
+
+        store.update_data(session["id"], remember_sign_in)
         challenge = (
             base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
             .decode()
@@ -473,8 +516,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session = store.get(request.cookies.get(COOKIE))
         if not session:
             return connection_return("expired")
-        oauth = session["data"].pop("oauth", None)
-        store.save(session)  # Consume state before exchanging the code.
+        oauth = session["data"].get("oauth")
+
+        def forget_sign_in(data: SessionData) -> None:
+            data.pop("oauth", None)
+
+        store.update_data(session["id"], forget_sign_in)  # Consume state before the exchange.
         if (
             not oauth
             or not state
@@ -504,15 +551,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             or not isinstance(token.get("expires_in"), (int, float))
         ):
             return connection_return("failed")
-        raw, new = store.create(
-            {
-                "service": "spotify",
+        spotify: Connections = {
+            "spotify": {
                 "access_token": token["access_token"],
                 "refresh_token": token["refresh_token"],
                 "expires": time.time() + token["expires_in"],
             }
-        )
-        store.delete(session["id"])
+        }
+        try:
+            raw = await rotate_with_connection(session, "spotify", spotify)
+        except Problem:
+            return connection_return("expired")
         response = RedirectResponse(settings.origin + "/?connected=spotify")
         cookie(response, raw)
         return response
@@ -546,14 +595,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         with reading_response("apple-music storefront"):
             storefront = catalog_text(result["data"][0]["id"])
-        raw, new = store.create(
-            {
-                "service": "apple-music",
-                "user_token": grant.musicUserToken,
-                "storefront": storefront,
-            }
-        )
-        store.delete(session["id"])
+        apple: Connections = {
+            "apple-music": {"user_token": grant.musicUserToken, "storefront": storefront}
+        }
+        raw = await rotate_with_connection(session, "apple-music", apple)
         response = JSONResponse({"authenticated": True, "service": "apple-music"})
         cookie(response, raw)
         return response

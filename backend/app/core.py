@@ -8,10 +8,10 @@ import os
 import secrets
 import sqlite3
 import time
-from collections.abc import Hashable, Iterable
+from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, NotRequired, Self, TypedDict
+from typing import Any, Literal, NotRequired, Self, TypedDict, cast
 
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.fernet import Fernet
@@ -31,21 +31,47 @@ class OAuthState(TypedDict):
     expires: float
 
 
-class SessionData(TypedDict, total=False):
-    """The encrypted part of a session: the connected service's credentials, if any.
+class SpotifyCredentials(TypedDict):
+    """A Spotify connection: its OAuth tokens and when the access token expires (a Unix time)."""
 
-    A Spotify session has access_token, refresh_token and expires (a Unix time). An Apple Music
-    session has user_token and storefront. oauth holds a Spotify sign-in that hasn't reached
-    its callback yet.
-    """
-
-    service: ServiceName
-    oauth: OAuthState
     access_token: str
     refresh_token: str
     expires: float
+
+
+class AppleMusicCredentials(TypedDict):
+    """An Apple Music connection: the Music User Token and the user's storefront, such as "us"."""
+
     user_token: str
     storefront: str
+
+
+# Each connected service's credentials, keyed by service name. Functional syntax, because
+# "apple-music" isn't a valid identifier.
+Connections = TypedDict(
+    "Connections",
+    {"spotify": SpotifyCredentials, "apple-music": AppleMusicCredentials},
+    total=False,
+)
+
+# The services a session can connect, in the order the session reports them.
+SERVICE_ORDER: tuple[ServiceName, ...] = ("spotify", "apple-music")
+
+
+class SessionData(TypedDict, total=False):
+    """The encrypted part of a session.
+
+    connections holds the credentials of every service the session has connected. service is
+    the active one, which catalog lookups and publishing use; the session counts as connected
+    only while connections holds it. oauth holds a Spotify sign-in that hasn't reached its
+    callback yet. scope is the public recovery scope that connecting a service carries to the
+    rotated session; see session_scope().
+    """
+
+    service: ServiceName
+    connections: Connections
+    oauth: OAuthState
+    scope: str
 
 
 class Session(TypedDict):
@@ -194,6 +220,63 @@ class Settings:
         }
 
 
+def connected_services(data: SessionData) -> list[ServiceName]:
+    """Return the services the session has connected, in SERVICE_ORDER."""
+    connections = data.get("connections", {})
+    return [service for service in SERVICE_ORDER if service in connections]
+
+
+def session_scope(session: Session) -> str:
+    """Return the session's stable, non-secret scope for the browser's recovery storage.
+
+    It's derived from the session's ID until a connect rotates the session, which stores it in
+    the new session's data, so it stays the same until the user disconnects or the session
+    expires. Sessions saved before the scope was stored keep the value derived from their ID.
+    """
+    return session["data"].get("scope") or Store.digest("public-scope:" + session["id"])
+
+
+def active_service_connected(data: SessionData) -> bool:
+    """Return whether the session's active service is one it has connected."""
+    return data.get("service") in connected_services(data)
+
+
+def upgrade_session_data(data: Any) -> SessionData:
+    """Return stored session data in today's shape, upgrading the older one-service shape.
+
+    Sessions saved before a session could connect several services kept one service's
+    credentials at the top level: access_token, refresh_token and expires for Spotify, or
+    user_token and storefront for Apple Music. One whose credentials are incomplete keeps only a
+    pending Spotify sign-in, if it had one, so it isn't connected. Data in today's shape, and an
+    anonymous session, come back unchanged. The upgrade isn't written back; the session's next
+    save stores today's shape.
+    """
+    service = data.get("service")
+    if service is None or "connections" in data:
+        # The store wrote it, from a SessionData.
+        return cast(SessionData, data)
+    upgraded: SessionData = {}
+    if "oauth" in data:
+        upgraded["oauth"] = data["oauth"]
+    if service == "spotify" and all(
+        key in data for key in ("access_token", "refresh_token", "expires")
+    ):
+        upgraded["service"] = "spotify"
+        upgraded["connections"] = {
+            "spotify": {
+                "access_token": data["access_token"],
+                "refresh_token": data["refresh_token"],
+                "expires": data["expires"],
+            }
+        }
+    elif service == "apple-music" and all(key in data for key in ("user_token", "storefront")):
+        upgraded["service"] = "apple-music"
+        upgraded["connections"] = {
+            "apple-music": {"user_token": data["user_token"], "storefront": data["storefront"]}
+        }
+    return upgraded
+
+
 class Store:
     """Sessions and publish operations in local SQLite, with session data encrypted at rest."""
 
@@ -286,7 +369,7 @@ class Store:
             return {
                 "id": row["id"],
                 "csrf": row["csrf"],
-                "data": json.loads(self.cipher.decrypt(row["data"].encode())),
+                "data": upgrade_session_data(json.loads(self.cipher.decrypt(row["data"].encode()))),
             }
         except Exception:
             return None
@@ -296,6 +379,42 @@ class Store:
         self.db.execute(
             "UPDATE sessions SET data=? WHERE id=?", (self.encrypt(session["data"]), session["id"])
         )
+
+    def update_data(self, sid: str, change: Callable[[SessionData], None]) -> SessionData | None:
+        """Apply change to a live session's stored data and save it, all in one step.
+
+        Nothing can run between the read and the write, so a writer that changes only its own
+        fields never undoes another request's change. Returns the changed data, or None if the
+        session expired or was deleted.
+        """
+        session = self.get_by_id(sid)
+        if session is None:
+            return None
+        change(session["data"])
+        self.save(session)
+        return session["data"]
+
+    def rotate(self, sid: str, data: SessionData) -> tuple[str, Session]:
+        """Replace a session with a new one holding data, and return the new cookie value.
+
+        Connecting a service rotates the session. Its publish operations move to the new session,
+        expiring no sooner than it does, so a publish that needs attention, and its idempotency
+        key, survive; only the old session itself is deleted.
+        """
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            raw, session = self.create(data)
+            self.db.execute(
+                "UPDATE operations SET owner=?, expires=MAX(expires, ?) WHERE owner=?",
+                (session["id"], time.time() + self.settings.ttl, sid),
+            )
+            self.db.execute("DELETE FROM sessions WHERE id=?", (sid,))
+            self.db.execute("COMMIT")
+        except Exception:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+        return raw, session
 
     def delete(self, sid: str) -> None:
         """Delete a session and its publish operations."""

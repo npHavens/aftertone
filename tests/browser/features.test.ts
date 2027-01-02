@@ -97,6 +97,7 @@ function sessionJson(service: string | null) {
   return {
     authenticated: !!service,
     service,
+    connected: service ? [service] : [],
     sessionScope: 'test-session',
     csrfToken: 'test-csrf',
     capabilities: { spotify: true, appleMusic: true, recognition: true },
