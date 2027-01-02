@@ -1141,7 +1141,13 @@ summary {
     padding-left: 42px;
   }
   .site-header {
-    gap: 12px;
+    flex-wrap: wrap;
+    gap: 0 12px;
+  }
+  /* The page links don't fit beside the wordmark on a phone, so they get their own row. */
+  .site-nav {
+    order: 1;
+    width: 100%;
   }
   .wordmark {
     font-size: 41px;

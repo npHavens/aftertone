@@ -2233,6 +2233,28 @@ test('the Listen link says when the service lacks the song or could not check it
   }
 });
 
+for (const service of ['spotify', null]) {
+  test(`the header fits a narrow phone ${service ? 'connected' : 'signed out'}`, async () => {
+    const { page, context } = await linerNotesPage(async () => {}, service);
+
+    try {
+      await page.getByRole('link', { name: 'Liner notes', exact: true }).waitFor();
+
+      for (const width of [320, 390]) {
+        await page.setViewportSize({ width, height: 700 });
+
+        assert.equal(
+          await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+          true,
+          `the Liner notes page scrolls sideways at ${width}px`,
+        );
+      }
+    } finally {
+      await context.close();
+    }
+  });
+}
+
 test('the header links the playlist builder and liner notes', async () => {
   const { page, context } = await fixturePage(async () => false);
 
