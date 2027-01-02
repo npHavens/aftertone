@@ -4,7 +4,9 @@ import { api, ApiError, errorMessage } from '@/lib/api';
 import {
   acknowledgeableUncertainty,
   definitiveRejection,
+  finishedPublish,
   irretrievablePublish,
+  publishHoldsSession,
   publishStorageKey,
   readPendingPublish,
   readPlaylistOperation,
@@ -12,11 +14,6 @@ import {
   type PendingPublish,
 } from '@/lib/publish-recovery';
 import type { PlaylistOperation, Session } from '@/types';
-
-// A completed or failed publish is over: there's nothing left to check with this session.
-function finished(status: PlaylistOperation['status'] | undefined) {
-  return status === 'completed' || status === 'failed';
-}
 
 export function usePublishOperation(session: Session | null) {
   const scope = session?.authenticated
@@ -189,7 +186,7 @@ export function usePublishOperation(session: Session | null) {
       !ready ||
       current.current?.scope !== scope ||
       request.current ||
-      !(finished(status) || (status === 'needs_attention' && acknowledged))
+      !(finishedPublish(status) || (status === 'needs_attention' && acknowledged))
     )
       return false;
     save(null);
@@ -204,8 +201,8 @@ export function usePublishOperation(session: Session | null) {
     busy,
     message: [message, storageWarning].filter(Boolean).join(' '),
     locked: !ready || !!pending,
-    // A publish still under way or needing a check keeps the session it has to be checked with.
-    unfinished: !ready || busy || (!!pending && !finished(pending.operation?.status)),
+    // Signing out now would lose the only way to check the publish.
+    holdsSession: !ready || busy || publishHoldsSession(pending),
     publish,
     check,
     clear,

@@ -20,7 +20,7 @@ import { api, ApiError, errorMessage } from '@/lib/api';
 import { describedTrackIds, repeatedSongIds, selectedTrackIds } from '@/lib/playlist-selection';
 import { formatWait } from '@/lib/utils';
 import { usePublishOperation } from '@/hooks/usePublishOperation';
-import type { DraftSong } from '@/types';
+import type { DraftSong, PlaylistOperation } from '@/types';
 import type { DescribeSummary } from '@/hooks/useDescribedSongs';
 import { PublishResult } from '@/components/playlist/PublishResult';
 
@@ -39,6 +39,22 @@ declare global {
 
 // Start a new mix resets the name to this, so a finished playlist's name isn't reused by accident.
 const defaultPlaylistName = 'My rediscovered favorites';
+
+// What Disconnect asks before it clears anything, or null when there's nothing to lose.
+function disconnectQuestion(
+  status: PlaylistOperation['status'] | undefined,
+  hasDraft: boolean,
+): string | null {
+  // Like "I've checked — start a new mix": a playlist may exist, and nothing is retried.
+  if (status === 'needs_attention')
+    return 'I have checked my music service and understand a playlist may already exist. Disconnect and clear this result? This will not retry or remove any saved music.';
+  // A published mix is cleared the way Start a new mix clears it, name included.
+  if (status === 'completed') return 'Disconnect and clear your albums and songs?';
+  if (hasDraft)
+    return 'Disconnect and clear your albums and songs? Your playlist name will be kept.';
+
+  return null;
+}
 
 function describedHelp(
   describing: boolean,
@@ -114,6 +130,7 @@ export default function Home() {
   const [connecting, setConnecting] = useState(false);
   const [kitLoaded, setKitLoaded] = useState(false);
   const [kitReady, setKitReady] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
   const [name, setName] = useState(defaultPlaylistName);
   const publisher = usePublishOperation(session);
   const { operation, busy: publishing, locked } = publisher;
@@ -207,15 +224,34 @@ export default function Home() {
     }
   }
 
-  async function disconnect() {
-    if (
-      (scanner.items.length || hasDescribed) &&
-      !window.confirm(
-        'Disconnect and clear your albums and songs? Your playlist name will be kept.',
-      )
-    )
-      return;
+  // Clears the published tab's draft and the name, once its publish result is cleared.
+  function resetPublishedMix() {
+    // Only the published draft is cleared: the other tab's draft wasn't published.
+    if (fromDescription) {
+      describer.reset();
+      setDescribeFormKey((key) => key + 1);
+    } else {
+      scanner.reset();
+    }
 
+    setName(defaultPlaylistName);
+  }
+
+  async function disconnect() {
+    const status = operation?.status;
+    const question = disconnectQuestion(status, !!scanner.items.length || hasDescribed);
+    if (question && !window.confirm(question)) return;
+    // Nothing may start a publish while the session is being deleted.
+    setDisconnecting(true);
+
+    try {
+      await signOut(status);
+    } finally {
+      setDisconnecting(false);
+    }
+  }
+
+  async function signOut(status: PlaylistOperation['status'] | undefined) {
     try {
       await api('/session', { method: 'DELETE' }, session?.csrfToken);
     } catch (error) {
@@ -229,8 +265,10 @@ export default function Home() {
       }
     }
 
-    // A finished publish's result belongs to the session that's now gone.
-    publisher.clear();
+    // A publish result belongs to the session that's now gone. A completed or acknowledged one
+    // starts a new mix, as Start a new mix would; a failed one keeps its name, as Edit this mix
+    // would.
+    if (publisher.clear(status === 'needs_attention') && status !== 'failed') resetPublishedMix();
     scanner.reset();
     describer.reset();
 
@@ -322,7 +360,7 @@ export default function Home() {
                 {session?.authenticated && (
                   <button
                     className="text-button"
-                    disabled={publisher.unfinished}
+                    disabled={publisher.holdsSession || disconnecting}
                     onClick={() => void disconnect()}
                   >
                     Disconnect
@@ -616,7 +654,8 @@ export default function Home() {
                   trackIds.length > 500 ||
                   unresolved ||
                   !name.trim() ||
-                  locked
+                  locked ||
+                  disconnecting
                 }
                 onClick={() => void publisher.publish(name, trackIds)}
               >
@@ -649,17 +688,7 @@ export default function Home() {
                     if (publisher.clear() && frozenDraft) setName(frozenDraft.name);
                   }}
                   onNewMix={(acknowledged) => {
-                    if (!publisher.clear(acknowledged)) return;
-
-                    // Only the published draft is cleared: the other tab's draft wasn't published.
-                    if (fromDescription) {
-                      describer.reset();
-                      setDescribeFormKey((key) => key + 1);
-                    } else {
-                      scanner.reset();
-                    }
-
-                    setName(defaultPlaylistName);
+                    if (publisher.clear(acknowledged)) resetPublishedMix();
                   }}
                 />
               )}
