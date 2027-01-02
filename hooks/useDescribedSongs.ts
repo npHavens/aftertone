@@ -1,11 +1,13 @@
 'use client';
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, errorMessage } from '@/lib/api';
+import { describedDraft } from '@/lib/playlist-selection';
 import type {
   DescribedSize,
   DescribedSong,
   DescribeResult,
   DraftSong,
+  PlaylistDraft,
   ProviderTrack,
 } from '@/types';
 
@@ -125,16 +127,23 @@ export function useDescribedSongs(csrf: string | undefined, sessionIdentity: str
       missed: current.missed.filter((song) => song.id !== id),
     }));
 
+  const { songs, missed, summary } = described;
+
+  const draft = useMemo<PlaylistDraft & { repeated: Set<string> }>(
+    () => ({ ...describedDraft(songs, missed, describing), reset }),
+    [songs, missed, describing, reset],
+  );
+
   return {
-    songs: described.songs,
-    missed: described.missed,
-    summary: described.summary,
+    ...draft,
+    songs,
+    missed,
+    summary,
     describing,
     error,
     describe,
     cancel,
     choose,
     remove,
-    reset,
   };
 }

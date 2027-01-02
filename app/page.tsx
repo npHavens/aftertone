@@ -17,10 +17,9 @@ import { useSession } from '@/hooks/useSession';
 import { useScanner } from '@/hooks/useScanner';
 import { useDescribedSongs } from '@/hooks/useDescribedSongs';
 import { api, ApiError, errorMessage } from '@/lib/api';
-import { describedTrackIds, repeatedSongIds, selectedTrackIds } from '@/lib/playlist-selection';
 import { formatWait } from '@/lib/utils';
 import { usePublishOperation } from '@/hooks/usePublishOperation';
-import type { DraftSong, PlaylistOperation } from '@/types';
+import type { DraftSong, PlaylistDraft, PlaylistOperation } from '@/types';
 import type { DescribeSummary } from '@/hooks/useDescribedSongs';
 import { PublishResult } from '@/components/playlist/PublishResult';
 
@@ -40,6 +39,25 @@ declare global {
 // Start a new mix resets the name to this, so a finished playlist's name isn't reused by accident.
 const defaultPlaylistName = 'My rediscovered favorites';
 
+// The words that change with the selected tab.
+const sourceCopy: Record<
+  PlaylistSource,
+  { step: string; heading: string; clear: string; tally: string }
+> = {
+  photos: {
+    step: 'Add photos',
+    heading: 'Give your shelf a spin.',
+    clear: 'Clear photos',
+    tally: 'albums',
+  },
+  describe: {
+    step: 'Describe a mix',
+    heading: 'Say the word.',
+    clear: 'Clear songs',
+    tally: 'to fix',
+  },
+};
+
 // What Disconnect asks before it clears anything, or null when there's nothing to lose.
 function disconnectQuestion(
   status: PlaylistOperation['status'] | undefined,
@@ -54,22 +72,6 @@ function disconnectQuestion(
     return 'Disconnect and clear your albums and songs? Your playlist name will be kept.';
 
   return null;
-}
-
-function describedHelp(
-  describing: boolean,
-  songCount: number,
-  missedCount: number,
-  toFix: number,
-): string {
-  if (describing) return 'Picking songs for your description…';
-  if (!songCount && missedCount)
-    return 'Search for a missed suggestion, or describe it differently.';
-  if (!songCount) return 'Describe what you want to hear to get song suggestions.';
-  if (toFix === 1) return 'Search for or remove the marked song.';
-  if (toFix) return `Search for or remove the ${toFix} marked songs.`;
-
-  return 'Your songs, in this order. Ready when you are.';
 }
 
 // The music service turned the lookups away for sending too many, and may have said for how long.
@@ -137,33 +139,14 @@ export default function Home() {
   const [dragging, setDragging] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
 
-  const albums = scanner.items
-    .filter((item) => item.status === 'confirmed' && item.album)
-    .map((item) => item.album!);
-
   // The playlist comes from whichever tab is selected.
-  const trackIds = fromDescription
-    ? describedTrackIds(describer.songs)
-    : selectedTrackIds(scanner.items);
-
-  // Songs without a track, or whose track an earlier song has, can't go into the playlist.
-  const repeated = repeatedSongIds(describer.songs);
-  const toFix = describer.songs.filter((song) => !song.track).length + repeated.size;
+  const draft: PlaylistDraft = fromDescription ? describer : scanner;
+  const copy = sourceCopy[source];
 
   const frozenDraft = publisher.pending
     ? (JSON.parse(publisher.pending.body) as { name: string; trackIds: string[] })
     : null;
 
-  // Every album, and every song in the playlist, must be resolved or removed first. A
-  // description whose suggestions all missed still needs a song found.
-  const unresolved = fromDescription
-    ? describer.describing || toFix > 0 || !describer.songs.length
-    : scanner.items.some((item) => item.status !== 'confirmed');
-
-  // Missed suggestions alone still make a review to finish.
-  const hasDescribed = !!describer.songs.length || !!describer.missed.length;
-  const hasDraft = fromDescription ? hasDescribed : !!scanner.items.length;
-  const mixReady = fromDescription ? !!trackIds.length : !!albums.length;
   const service = session?.service === 'apple-music' ? 'Apple Music' : 'Spotify';
 
   useEffect(() => {
@@ -227,19 +210,14 @@ export default function Home() {
   // Clears the published tab's draft and the name, once its publish result is cleared.
   function resetPublishedMix() {
     // Only the published draft is cleared: the other tab's draft wasn't published.
-    if (fromDescription) {
-      describer.reset();
-      setDescribeFormKey((key) => key + 1);
-    } else {
-      scanner.reset();
-    }
-
+    draft.reset();
+    if (fromDescription) setDescribeFormKey((key) => key + 1);
     setName(defaultPlaylistName);
   }
 
   async function disconnect() {
     const status = operation?.status;
-    const question = disconnectQuestion(status, !!scanner.items.length || hasDescribed);
+    const question = disconnectQuestion(status, scanner.hasDraft || describer.hasDraft);
     if (question && !window.confirm(question)) return;
     // Nothing may start a publish while the session is being deleted.
     setDisconnecting(true);
@@ -318,19 +296,14 @@ export default function Home() {
         <ConnectionReturnNotice connected={!!session?.authenticated} />
         <Hero />
         <nav className="steps" aria-label="Playlist creation steps">
-          {[
-            'Connect',
-            fromDescription ? 'Describe a mix' : 'Add photos',
-            'Review matches',
-            'Make a playlist',
-          ].map((label, index) => (
+          {['Connect', copy.step, 'Review matches', 'Make a playlist'].map((label, index) => (
             <span
               key={index}
               className={
                 (index === 0 && !session?.authenticated) ||
-                (index === 1 && session?.authenticated && !hasDraft && !publisher.pending) ||
-                (index === 2 && hasDraft && unresolved) ||
-                (index === 3 && ((mixReady && !unresolved) || !!publisher.pending))
+                (index === 1 && session?.authenticated && !draft.hasDraft && !publisher.pending) ||
+                (index === 2 && draft.hasDraft && !draft.ready) ||
+                (index === 3 && (draft.ready || !!publisher.pending))
                   ? 'step active'
                   : 'step'
               }
@@ -419,16 +392,11 @@ export default function Home() {
             <section className="panel photos-panel">
               <div className="section-heading">
                 <h2>
-                  <span className="section-number">02</span>{' '}
-                  {fromDescription ? 'Say the word.' : 'Give your shelf a spin.'}
+                  <span className="section-number">02</span> {copy.heading}
                 </h2>
-                {hasDraft && (
-                  <button
-                    className="text-button"
-                    disabled={locked}
-                    onClick={fromDescription ? describer.reset : scanner.reset}
-                  >
-                    {fromDescription ? 'Clear songs' : 'Clear photos'}
+                {draft.hasDraft && (
+                  <button className="text-button" disabled={locked} onClick={draft.reset}>
+                    {copy.clear}
                   </button>
                 )}
               </div>
@@ -512,14 +480,14 @@ export default function Home() {
                   available={!!session?.capabilities.recognition}
                   locked={locked}
                   describing={describer.describing}
-                  described={hasDescribed}
+                  described={describer.hasDraft}
                   error={describer.error}
                   onDescribe={(description, size) => void describer.describe(description, size)}
                   onCancel={describer.cancel}
                 />
               </div>
             </section>
-            {fromDescription && hasDescribed && (
+            {fromDescription && draft.hasDraft && (
               <section className="review-section">
                 <div className="section-heading">
                   <h2>
@@ -540,7 +508,7 @@ export default function Home() {
                         song={song}
                         number={index + 1}
                         service={service}
-                        repeated={repeated.has(song.id)}
+                        repeated={describer.repeated.has(song.id)}
                         locked={locked}
                         focusOnMount={song.id === addedSongId}
                         onFocused={() => setAddedSongId(null)}
@@ -577,7 +545,7 @@ export default function Home() {
                 )}
               </section>
             )}
-            {!fromDescription && !!scanner.items.length && (
+            {!fromDescription && draft.hasDraft && (
               <section className="review-section">
                 <div className="section-heading">
                   <h2>
@@ -631,14 +599,14 @@ export default function Home() {
               />
               <div className="mix-counts">
                 <div>
-                  <strong>
-                    {(fromDescription ? toFix : albums.length).toString().padStart(2, '0')}
-                  </strong>
-                  <span>{fromDescription ? 'to fix' : 'albums'}</span>
+                  <strong>{draft.tally.toString().padStart(2, '0')}</strong>
+                  <span>{copy.tally}</span>
                 </div>
                 <div>
                   <strong>
-                    {(frozenDraft?.trackIds.length ?? trackIds.length).toString().padStart(2, '0')}
+                    {(frozenDraft?.trackIds.length ?? draft.trackIds.length)
+                      .toString()
+                      .padStart(2, '0')}
                   </strong>
                   <span>tracks</span>
                 </div>
@@ -649,35 +617,14 @@ export default function Home() {
               <button
                 className="button publish-button"
                 disabled={
-                  !session?.authenticated ||
-                  !trackIds.length ||
-                  trackIds.length > 500 ||
-                  unresolved ||
-                  !name.trim() ||
-                  locked ||
-                  disconnecting
+                  !session?.authenticated || !draft.ready || !name.trim() || locked || disconnecting
                 }
-                onClick={() => void publisher.publish(name, trackIds)}
+                onClick={() => void publisher.publish(name, draft.trackIds)}
               >
                 {publishing ? 'Saving your playlist…' : 'Make my playlist'}{' '}
                 <span aria-hidden="true">▶</span>
               </button>
-              <p className="helper">
-                {fromDescription
-                  ? describedHelp(
-                      describer.describing,
-                      describer.songs.length,
-                      describer.missed.length,
-                      toFix,
-                    )
-                  : trackIds.length > 500
-                    ? 'Choose 500 tracks or fewer. Open an album’s track list to deselect songs.'
-                    : unresolved
-                      ? 'Review every album before creating your playlist.'
-                      : albums.length > 0 && !trackIds.length
-                        ? 'Choose at least one track from your albums to create a playlist.'
-                        : 'Your albums, in your order. Ready when you are.'}
-              </p>
+              <p className="helper">{draft.help}</p>
               {publisher.pending && (
                 <PublishResult
                   operation={operation}

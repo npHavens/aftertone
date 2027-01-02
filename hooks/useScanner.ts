@@ -1,8 +1,9 @@
 'use client';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, errorMessage } from '@/lib/api';
 import { shrinkImage, validateImage } from '@/lib/image';
-import type { ScanItem, RecognitionResult, ProviderAlbum } from '@/types';
+import { scannedDraft } from '@/lib/playlist-selection';
+import type { PlaylistDraft, ScanItem, RecognitionResult, ProviderAlbum } from '@/types';
 
 export function useScanner(
   csrf: string | undefined,
@@ -164,5 +165,7 @@ export function useScanner(
     commit(next);
   };
 
-  return { items, error, addFiles, remove, choose, toggleTrack, retry, move, reset };
+  const draft = useMemo<PlaylistDraft>(() => ({ ...scannedDraft(items), reset }), [items, reset]);
+
+  return { ...draft, items, error, addFiles, remove, choose, toggleTrack, retry, move };
 }
