@@ -25,7 +25,14 @@ from pydantic import BaseModel, Field, StringConstraints
 from starlette.middleware.base import RequestResponseEndpoint
 
 from .core import Operation, Problem, PublishPayload, RateLimiter, Session, Settings, Store
-from .providers import ProviderAlbum, Providers, ProviderTrack
+from .providers import (
+    MALFORMED_CATALOG_ERRORS,
+    ProviderAlbum,
+    Providers,
+    ProviderTrack,
+    catalog_text,
+    reading_response,
+)
 
 if TYPE_CHECKING:
     # For type checking only. At runtime the SDK is imported when recognition first runs.
@@ -77,8 +84,6 @@ RATE_LIMIT_PAUSES = (5, 10, 20)
 # hours Spotify asks for once an app's quota is used up, stops the lookups at once, and the
 # user is told how long the service asked them to wait.
 LONGEST_RATE_LIMIT_WAIT_SECONDS = 30
-# What a catalog response that isn't shaped as expected raises while it's read.
-MALFORMED_CATALOG_ERRORS = (KeyError, IndexError, TypeError, AttributeError)
 
 ModelReply = TypeVar("ModelReply", bound=BaseModel)
 
@@ -270,9 +275,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     The store and the provider HTTP client open when the app starts and close when it stops.
     """
     settings = settings or Settings.env()
-    if settings.apple_private_path and not settings.apple_key_available():
+    if settings.apple_private_path and settings.apple_signing_key is None:
         # The path itself stays out of the log, like every other configured value.
-        logger.warning("Apple Music is off: APPLE_PRIVATE_KEY_PATH doesn't name an existing file.")
+        logger.warning(
+            "Apple Music is off: APPLE_PRIVATE_KEY_PATH doesn't name a readable signing key, "
+            "such as Apple's .p8 file."
+        )
     # Assigned by the lifespan, so requests need a server that runs it, as uvicorn and
     # `with TestClient(app)` do.
     store: Store
@@ -536,11 +544,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise Problem(
                 "provider_authorization", "Apple Music could not determine your storefront.", 401
             )
+        with reading_response("apple-music storefront"):
+            storefront = catalog_text(result["data"][0]["id"])
         raw, new = store.create(
             {
                 "service": "apple-music",
                 "user_token": grant.musicUserToken,
-                "storefront": result["data"][0]["id"],
+                "storefront": storefront,
             }
         )
         store.delete(session["id"])
@@ -660,8 +670,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if error.code in RECONNECT_CODES:
                 raise
             return None
-        except MALFORMED_CATALOG_ERRORS:
-            return None
 
     @app.post("/api/recognize", response_model=None)
     async def recognize(request: Request, file: Annotated[UploadFile, File()]) -> RecognitionResult:
@@ -721,8 +729,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         Gemini's order. At most SONG_LOOKUPS lookups run at once. None starts once size tracks
         are found or the user has left. A rate limit pauses every lookup and sends the refused
         ones again (see pause_for()); one that stops the lookups leaves the rest listed as not
-        checked without being sent. Running lookups are never cancelled, because one may be
-        saving a refreshed Spotify token. outcome() raises what must fail the whole description.
+        checked without being sent. Running lookups aren't cancelled; each ends within its
+        timeout. outcome() raises what must fail the whole description.
         """
 
         async def look_up(song: SongProposal) -> ProviderTrack | None:
@@ -748,7 +756,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ) -> DescribedSong:
             # A failed lookup leaves only its song unchecked, like a failed catalog search
             # after recognition. Authorization failures are raised, because every lookup would
-            # fail the same way.
+            # fail the same way. A malformed response is already a Problem, but a track whose
+            # title or artist isn't text still fails the match with a MALFORMED_CATALOG_ERRORS.
             proposal: ProposedSong = {"artist": song.artist, "title": song.title}
             if isinstance(result, Problem) and result.code in RECONNECT_CODES:
                 raise result

@@ -6,13 +6,17 @@ import asyncio
 import logging
 import re
 import time
+from collections.abc import Coroutine, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Any, TypedDict
+from typing import Any, TypedDict, TypeVar
 from urllib.parse import urlparse
 
+import anyio
 import httpx
 import jwt
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from .core import (
     Operation,
@@ -76,6 +80,9 @@ PREFLIGHT_FAILED = (
 
 # A JSON object from Spotify or Apple Music. Only the fields the adapters read are relied on.
 ProviderJSON = dict[str, Any]
+# What reading a response that isn't shaped as the adapters expect raises, such as a missing key.
+MALFORMED_CATALOG_ERRORS = (KeyError, IndexError, TypeError, AttributeError)
+Result = TypeVar("Result")
 
 
 class ProviderTrack(TypedDict):
@@ -119,8 +126,60 @@ def unavailable_track() -> Problem:
 
 
 def invalid_response() -> Problem:
-    """Return the error for a music service response that isn't a JSON object."""
+    """Return the error for a music service response that isn't shaped as expected."""
     return Problem("provider_error", "The music service returned an invalid response.", 502)
+
+
+@contextmanager
+def reading_response(what: str) -> Iterator[None]:
+    """Report a reply the block can't read as provider_error, instead of a server error.
+
+    what names the reply in the log, such as "spotify album search". Only the error's class is
+    logged, never the reply.
+    """
+    try:
+        yield
+    except MALFORMED_CATALOG_ERRORS as error:
+        logger.warning("Malformed %s reply (%s)", what, type(error).__name__)
+        raise invalid_response() from error
+
+
+def catalog_text(value: object) -> str:
+    """Return value if it's a non-empty string, as catalog IDs and names must be.
+
+    Anything else raises TypeError, so inside reading_response() it becomes provider_error
+    where it's read, instead of failing later wherever the value is used.
+    """
+    if not isinstance(value, str) or not value:
+        raise TypeError("expected a non-empty string")
+    return value
+
+
+async def finish_even_if_cancelled(work: Coroutine[Any, Any, Result]) -> Result:
+    """Await work to the end even if the caller is cancelled meanwhile, then pass that on.
+
+    work runs as its own task, so a cancellation doesn't interrupt it, and the caller waits for
+    it either way, so it's never left running on its own. A task.cancel() that arrived meanwhile
+    is raised once work has finished, in place of its result or error. A cancelled anyio scope,
+    which is how Starlette stops a request, reaches the caller at its next await after this.
+    """
+    task = asyncio.create_task(work)
+    cancellation: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            # A cancelled anyio scope cancels a waiting task again on every event-loop turn, so
+            # without the shield this loop would spin until work finished. Unlike awaiting the
+            # task itself, wait() doesn't cancel it when this call is.
+            with anyio.CancelScope(shield=True):
+                await asyncio.wait([task])
+        except asyncio.CancelledError as error:
+            cancellation = error
+    if cancellation is None:
+        return task.result()
+    if not task.cancelled():
+        # Mark an error as seen, so asyncio doesn't log it as never retrieved.
+        task.exception()
+    raise cancellation
 
 
 def joined_text(*parts: object) -> str:
@@ -247,8 +306,7 @@ class Providers:
         The browser token is limited to the app's origin, lasts APPLE_BROWSER_TOKEN_LIFETIME
         and is signed for every request, so each page that configures MusicKit gets all of it.
         The server token has no origin limit, lasts APPLE_SERVER_TOKEN_LIFETIME, never reaches
-        the browser and is reused until APPLE_SERVER_TOKEN_MIN_REMAINING seconds are left,
-        without checking the key file again.
+        the browser and is reused until APPLE_SERVER_TOKEN_MIN_REMAINING seconds are left.
         """
         cached = self.apple_server_token
         if (
@@ -256,9 +314,10 @@ class Providers:
             and cached
             and cached["expires"] - APPLE_SERVER_TOKEN_MIN_REMAINING > time.time()
         ):
-            # A token already signed stays valid, so a key file moved mid-publish can't stop it.
             return cached["token"]
-        if not self.settings.capabilities()["appleMusic"]:
+        # capabilities() already requires the key; checking it here too tells mypy it's set.
+        key = self.settings.apple_signing_key
+        if key is None or not self.settings.capabilities()["appleMusic"]:
             raise Problem(
                 "setup_required",
                 "Configure Apple Music developer credentials and server encryption key.",
@@ -267,13 +326,18 @@ class Providers:
         if browser:
             # MusicKit's token is limited to this app. Server calls send no Origin header,
             # so they use an unrestricted token that never reaches the browser.
-            signed = self.sign_apple_token(APPLE_BROWSER_TOKEN_LIFETIME, self.settings.origin)
+            signed = self.sign_apple_token(key, APPLE_BROWSER_TOKEN_LIFETIME, self.settings.origin)
             return signed["token"]
-        self.apple_server_token = self.sign_apple_token(APPLE_SERVER_TOKEN_LIFETIME)
+        self.apple_server_token = self.sign_apple_token(key, APPLE_SERVER_TOKEN_LIFETIME)
         return self.apple_server_token["token"]
 
-    def sign_apple_token(self, lifetime: int, origin: str | None = None) -> SignedToken:
-        """Sign a developer token that lasts lifetime seconds, limited to origin if one is given."""
+    def sign_apple_token(
+        self, key: ec.EllipticCurvePrivateKey, lifetime: int, origin: str | None = None
+    ) -> SignedToken:
+        """Sign a developer token that lasts lifetime seconds, limited to origin if one is given.
+
+        key is the one the settings loaded at startup, so no request reads the key file.
+        """
         now = int(time.time())
         claims: dict[str, Any] = {
             "iss": self.settings.apple_team,
@@ -282,17 +346,7 @@ class Providers:
         }
         if origin:
             claims["origin"] = [origin]
-        try:
-            token = jwt.encode(
-                claims,
-                self.settings.apple_key_path.read_text(),
-                algorithm="ES256",
-                headers={"kid": self.settings.apple_key},
-            )
-        except Exception as error:
-            raise Problem(
-                "setup_required", "Apple Music signing key could not be loaded.", 503
-            ) from error
+        token = jwt.encode(claims, key, algorithm="ES256", headers={"kid": self.settings.apple_key})
         return {"token": token, "expires": now + lifetime}
 
     async def send(self, method: str, url: str, **kwargs: Any) -> ProviderJSON:
@@ -369,35 +423,11 @@ class Providers:
                 # Re-read under the lock so concurrent calls see a token another call refreshed.
                 data = self.current_data(session)
                 if data.get("expires", 0) <= time.time() + 60:
-                    try:
-                        token = await self.send(
-                            "POST",
-                            "https://accounts.spotify.com/api/token",
-                            data={
-                                "grant_type": "refresh_token",
-                                "refresh_token": data["refresh_token"],
-                                "client_id": self.settings.spotify_id,
-                            },
-                        )
-                    except Problem as error:
-                        error.write_not_started = True
-                        raise
-                    if not token.get("access_token") or not isinstance(
-                        token.get("expires_in"), (int, float)
-                    ):
-                        raise Problem(
-                            "provider_authorization",
-                            "Spotify did not return a valid authorization. Reconnect.",
-                            401,
-                        )
-                    data.update(
-                        {
-                            "access_token": token["access_token"],
-                            "expires": time.time() + token["expires_in"],
-                            "refresh_token": token.get("refresh_token", data["refresh_token"]),
-                        }
-                    )
-                    self.store.save(session)
+                    # Spotify can rotate the refresh token, and only its reply carries the new
+                    # one. Cancelling the caller, such as a publish, mid-refresh would lose it
+                    # and force a reconnect, so the refresh always finishes and is saved first,
+                    # still under the lock.
+                    await finish_even_if_cancelled(self.refresh_spotify_token(session, data))
             base = "https://api.spotify.com/v1"
             headers = {"Authorization": "Bearer " + data["access_token"]}
         else:
@@ -415,13 +445,43 @@ class Providers:
             url = base + path
         return await self.send(method, url, headers=headers, **kwargs)
 
+    async def refresh_spotify_token(self, session: Session, data: SessionData) -> None:
+        """Exchange the session's refresh token for a new access token, and save both."""
+        try:
+            token = await self.send(
+                "POST",
+                "https://accounts.spotify.com/api/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": data["refresh_token"],
+                    "client_id": self.settings.spotify_id,
+                },
+            )
+        except Problem as error:
+            error.write_not_started = True
+            raise
+        if not token.get("access_token") or not isinstance(token.get("expires_in"), (int, float)):
+            raise Problem(
+                "provider_authorization",
+                "Spotify did not return a valid authorization. Reconnect.",
+                401,
+            )
+        data.update(
+            {
+                "access_token": token["access_token"],
+                "expires": time.time() + token["expires_in"],
+                "refresh_token": token.get("refresh_token", data["refresh_token"]),
+            }
+        )
+        self.store.save(session)
+
     def album_shape(self, item: ProviderJSON, service: ServiceName) -> ProviderAlbum:
         """Convert a Spotify or Apple Music album into the app's album, with no tracks yet."""
         if service == "spotify":
             return {
-                "id": item["id"],
+                "id": catalog_text(item["id"]),
                 "service": service,
-                "title": item["name"],
+                "title": catalog_text(item["name"]),
                 "artist": ", ".join(artist["name"] for artist in item.get("artists", [])),
                 "artworkUrl": next((image["url"] for image in item.get("images", [])), None),
                 "url": item.get("external_urls", {}).get("spotify"),
@@ -430,9 +490,9 @@ class Providers:
         attributes = item["attributes"]
         art = attributes.get("artwork", {}).get("url")
         return {
-            "id": item["id"],
+            "id": catalog_text(item["id"]),
             "service": service,
-            "title": attributes["name"],
+            "title": catalog_text(attributes["name"]),
             "artist": attributes.get("artistName", ""),
             "artworkUrl": art.replace("{w}", "400").replace("{h}", "400") if art else None,
             "url": attributes.get("url"),
@@ -443,16 +503,16 @@ class Providers:
         """Convert a Spotify or Apple Music track into the app's track."""
         if service == "spotify":
             return {
-                "id": track["id"],
-                "title": track["name"],
+                "id": catalog_text(track["id"]),
+                "title": catalog_text(track["name"]),
                 "artist": ", ".join(artist["name"] for artist in track.get("artists", [])),
                 "durationMs": track.get("duration_ms"),
                 "url": track.get("external_urls", {}).get("spotify"),
             }
         attributes = track["attributes"]
         return {
-            "id": track["id"],
-            "title": attributes["name"],
+            "id": catalog_text(track["id"]),
+            "title": catalog_text(attributes["name"]),
             "artist": attributes.get("artistName", ""),
             "durationMs": attributes.get("durationInMillis"),
             "url": attributes.get("url"),
@@ -476,7 +536,8 @@ class Providers:
                 "/search",
                 params={"q": q, "type": "album", "limit": 10, "offset": offset},
             )
-            items = result.get("albums", {}).get("items", [])
+            with reading_response("spotify album search"):
+                items = result.get("albums", {}).get("items", [])
         else:
             result = await self.request(
                 session,
@@ -484,8 +545,10 @@ class Providers:
                 "/v1/catalog/" + session["data"]["storefront"] + "/search",
                 params={"term": q, "types": "albums", "limit": 10, "offset": offset},
             )
-            items = result.get("results", {}).get("albums", {}).get("data", [])
-        return [self.album_shape(item, service) for item in items]
+            with reading_response("apple-music album search"):
+                items = result.get("results", {}).get("albums", {}).get("data", [])
+        with reading_response(service + " album search"):
+            return [self.album_shape(item, service) for item in items]
 
     async def search_tracks(
         self,
@@ -513,7 +576,8 @@ class Providers:
                 params={"q": q, "type": "track", "limit": limit},
                 timeout=timeout,
             )
-            items = result.get("tracks", {}).get("items", [])
+            with reading_response("spotify song search"):
+                items = result.get("tracks", {}).get("items", [])
         else:
             result = await self.request(
                 session,
@@ -522,9 +586,11 @@ class Providers:
                 params={"term": q, "types": "songs", "limit": limit},
                 timeout=timeout,
             )
-            items = result.get("results", {}).get("songs", {}).get("data", [])
-        playable = [item for item in items if self.playable_track(item, service)]
-        return [self.track_shape(item, service) for item in playable]
+            with reading_response("apple-music song search"):
+                items = result.get("results", {}).get("songs", {}).get("data", [])
+        with reading_response(service + " song search"):
+            playable = [item for item in items if self.playable_track(item, service)]
+            return [self.track_shape(item, service) for item in playable]
 
     async def find_track(
         self, session: Session, artist: str, title: str, timeout: float
@@ -558,7 +624,8 @@ class Providers:
             item = await self.request(
                 session, "GET", "/albums/" + album_id, params={"market": "from_token"}
             )
-            page = item["tracks"]
+            with reading_response("spotify album"):
+                page = item["tracks"]
         else:
             result = await self.request(
                 session,
@@ -567,24 +634,30 @@ class Providers:
             )
             if not result.get("data"):
                 raise Problem("catalog_miss", "Album unavailable in your storefront.", 404)
-            item = result["data"][0]
-            page = item["relationships"]["tracks"]
-        album = self.album_shape(item, service)
+            with reading_response("apple-music album"):
+                item = result["data"][0]
+                page = item["relationships"]["tracks"]
+        with reading_response(service + " album"):
+            album = self.album_shape(item, service)
         # Spotify tracks it said are playable in the user's market, as preflight would. A page
         # without is_playable, such as one whose next URL dropped the market, verifies nothing.
         # Apple Music tracks are never recorded: its preflight checks APPLE_SONG_BATCH tracks per
         # request, so a playlist of a few hundred costs one or two requests anyway.
         verified: list[str] = []
         for _ in range(100):
-            for track in page.get("items" if service == "spotify" else "data", []):
-                if self.playable_track(track, service):
-                    album["tracks"].append(self.track_shape(track, service))
-                    if service == "spotify" and track.get("is_playable") is True:
-                        verified.append(track["id"])
-            if not page.get("next"):
+            with reading_response(service + " album tracks"):
+                for track in page.get("items" if service == "spotify" else "data", []):
+                    if self.playable_track(track, service):
+                        album["tracks"].append(self.track_shape(track, service))
+                        if service == "spotify" and track.get("is_playable") is True:
+                            verified.append(track["id"])
+                next_page = page.get("next")
+            if not next_page:
                 self.verified.remember(session["id"], verified)
                 return album
-            page = await self.request(session, "GET", page["next"])
+            if not isinstance(next_page, str):
+                raise invalid_response()
+            page = await self.request(session, "GET", next_page)
         raise Problem("provider_error", "Album track pagination exceeded the safety limit.", 502)
 
     async def validate_spotify_tracks(self, session: Session, ids: list[str]) -> None:
@@ -607,9 +680,10 @@ class Providers:
                     if not isinstance(error, Exception):
                         raise
 
-        # A failure doesn't cancel the running checks, because one may be saving a refreshed
-        # Spotify token. With return_exceptions, gather waits until every check has stopped before
-        # it raises a worker's error or the publish's cancellation, so none is left running.
+        # A failure doesn't cancel the running checks; they finish first. Cancelling the publish
+        # does, though a check refreshing the Spotify token finishes and saves the refresh first
+        # (see request()). With return_exceptions, gather waits until every check has stopped
+        # before it raises a worker's error or the publish's cancellation, so none is left running.
         # KeyboardInterrupt and SystemExit are different: they stop the event loop at once.
         results = await asyncio.gather(
             *(worker() for _ in range(VALIDATION_CONCURRENCY)), return_exceptions=True

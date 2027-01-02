@@ -1,12 +1,15 @@
 import asyncio
+import gc
 import io
 import json
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import anyio
 import httpx
 import jwt
 import pytest
@@ -178,7 +181,7 @@ def test_spotify_login_returns_every_failure_to_the_app(setup, tmp_path):
 
 def test_page_loads_do_not_use_up_spotify_sign_in_attempts(tmp_path):
     settings, _ = apple_settings(tmp_path)
-    settings.spotify_id = "test"
+    settings = replace(settings, spotify_id="test")
     with TestClient(create_app(settings)) as client:
         client.get("/api/session")
         # Each page load fetches the Apple developer token, including every return from Spotify.
@@ -473,18 +476,7 @@ def test_create_failure_classification(setup, status, expected):
 @pytest.mark.parametrize("service", ["spotify", "apple-music"])
 def test_partial_publish_retains_checkpoint_without_replay(setup, service):
     app, client = setup
-    raw, _ = app.state.store.create(
-        {
-            "service": service,
-            "access_token": "access",
-            "refresh_token": "refresh",
-            "expires": time.time() + 3600,
-            "user_token": "apple",
-            "storefront": "us",
-        }
-    )
-    client.cookies.set(COOKIE, raw)
-    app.state.providers.developer_token = lambda: "developer"
+    connect_service(app, client, service)
     writes = []
     url = "https://example.test/playlist"
 
@@ -543,6 +535,129 @@ def test_spotify_refresh_rotates_and_reuses_token(setup):
     assert len(refreshes) == 1
     stored = app.state.store.get(client.cookies.get(COOKIE))
     assert stored["data"]["refresh_token"] == "new-refresh"
+
+
+def test_cancelling_a_call_mid_refresh_still_saves_the_rotated_token_once(setup):
+    app, client = setup
+    session = connect(app, client)
+    session["data"]["expires"] = 0
+    app.state.store.save(session)
+    providers = app.state.providers
+    sent = []
+
+    async def cancel_mid_refresh():
+        refreshing = asyncio.Event()
+
+        async def upstream(request):
+            sent.append(request)
+            if request.url.host != "accounts.spotify.com":
+                return httpx.Response(200, json={"id": "me"})
+            refreshing.set()
+            # Spotify has rotated the refresh token by now; only this reply carries the new one.
+            await asyncio.sleep(0.05)
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "new-access",
+                    "refresh_token": "new-refresh",
+                    "expires_in": 3600,
+                },
+            )
+
+        providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+        cancelled = asyncio.create_task(providers.request(session, "GET", "/me"))
+        await refreshing.wait()
+        cancelled.cancel()
+        # A call that starts meanwhile waits for the refresh instead of sending its own.
+        waiting = asyncio.create_task(providers.request(dict(session), "GET", "/me"))
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        assert await waiting == {"id": "me"}
+
+    asyncio.run(cancel_mid_refresh())
+    assert [request.url.host for request in sent] == ["accounts.spotify.com", "api.spotify.com"]
+    assert sent[1].headers["authorization"] == "Bearer new-access"
+    stored = app.state.store.get(client.cookies.get(COOKIE))
+    assert stored["data"]["refresh_token"] == "new-refresh"
+    assert stored["data"]["access_token"] == "new-access"
+
+
+def test_a_cancel_scope_stopping_a_call_mid_refresh_waits_without_spinning(setup, monkeypatch):
+    app, client = setup
+    session = connect(app, client)
+    session["data"]["expires"] = 0
+    app.state.store.save(session)
+    providers = app.state.providers
+    interrupted = 0
+    wait = asyncio.wait
+
+    # Routes run inside anyio task groups, whose cancel scope cancels a waiting task again on
+    # every event-loop turn until it leaves the scope.
+    async def counting_wait(*args, **kwargs):
+        nonlocal interrupted
+        try:
+            return await wait(*args, **kwargs)
+        except asyncio.CancelledError:
+            interrupted += 1
+            raise
+
+    monkeypatch.setattr(asyncio, "wait", counting_wait)
+
+    async def cancel_mid_refresh():
+        refreshing = asyncio.Event()
+
+        async def upstream(request):
+            refreshing.set()
+            await asyncio.sleep(0.05)
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "new-access",
+                    "refresh_token": "new-refresh",
+                    "expires_in": 3600,
+                },
+            )
+
+        providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+        async with anyio.create_task_group() as group:
+            group.start_soon(providers.request, session, "GET", "/me")
+            await refreshing.wait()
+            group.cancel_scope.cancel()
+
+    asyncio.run(cancel_mid_refresh())
+    assert interrupted <= 1
+    stored = app.state.store.get(client.cookies.get(COOKIE))
+    assert stored["data"]["refresh_token"] == "new-refresh"
+
+
+def test_a_refresh_that_fails_after_its_caller_was_cancelled_raises_the_cancellation(setup, caplog):
+    app, client = setup
+    session = connect(app, client)
+    session["data"]["expires"] = 0
+    app.state.store.save(session)
+    providers = app.state.providers
+
+    async def cancel_mid_refresh():
+        refreshing = asyncio.Event()
+
+        async def upstream(request):
+            refreshing.set()
+            await asyncio.sleep(0.05)
+            return httpx.Response(400, json={"error": "invalid_grant"})
+
+        providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+        call = asyncio.create_task(providers.request(session, "GET", "/me"))
+        await refreshing.wait()
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    asyncio.run(cancel_mid_refresh())
+    # The refresh's own error was seen, so asyncio doesn't report it once the task is collected.
+    gc.collect()
+    assert "exception was never retrieved" not in caplog.text
+    stored = app.state.store.get(client.cookies.get(COOKIE))
+    assert stored["data"]["refresh_token"] == "SECRET_REFRESH"
 
 
 def test_apple_expired_authorization_requests_reconnect(setup):
@@ -918,6 +1033,22 @@ def apple_catalog(album_tracks=(), failure=None, **reply):
         return httpx.Response(204)
 
     return upstream, lookups, writes
+
+
+def connect_service(app, client, service):
+    """Connect a session to service, with unexpired tokens for either service."""
+    raw, _ = app.state.store.create(
+        {
+            "service": service,
+            "access_token": "access",
+            "refresh_token": "refresh",
+            "expires": time.time() + 3600,
+            "user_token": "apple",
+            "storefront": "us",
+        }
+    )
+    client.cookies.set(COOKIE, raw)
+    app.state.providers.developer_token = lambda: "developer"
 
 
 def connect_apple(app, client):
@@ -1378,16 +1509,22 @@ import app.main
     assert result.returncode == 0, result.stderr
 
 
-def apple_settings(tmp_path):
-    key = ec.generate_private_key(ec.SECP256R1())
-    key_path = tmp_path / "AuthKey_TEST.p8"
-    key_path.write_bytes(
+def write_key(path, curve):
+    """Write a new private key on curve to path, in PEM as Apple's .p8 files are."""
+    key = ec.generate_private_key(curve)
+    path.write_bytes(
         key.private_bytes(
             serialization.Encoding.PEM,
             serialization.PrivateFormat.PKCS8,
             serialization.NoEncryption(),
         )
     )
+    return key
+
+
+def apple_settings(tmp_path):
+    key_path = tmp_path / "AuthKey_TEST.p8"
+    write_key(key_path, ec.SECP256R1())
     settings = Settings(
         store_path=str(tmp_path / "store.sqlite3"),
         encryption_key=Fernet.generate_key().decode(),
@@ -1402,12 +1539,19 @@ def claims(token):
     return jwt.decode(token, options={"verify_signature": False})
 
 
-def test_apple_music_is_offered_only_when_the_key_file_exists(tmp_path):
+def test_apple_music_is_offered_only_with_a_usable_signing_key(tmp_path):
     settings, key_path = apple_settings(tmp_path)
     assert settings.capabilities()["appleMusic"] is True
-    # A typo in the file name, and the folder instead of the file.
-    for wrong_path in [tmp_path / "AuthKey_TYPO.p8", tmp_path]:
-        settings.apple_private_path = str(wrong_path)
+    empty = tmp_path / "empty.p8"
+    empty.write_bytes(b"")
+    certificate = tmp_path / "aps.cer"
+    certificate.write_text("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+    # ES256 can't sign with a key on another curve.
+    other_curve = tmp_path / "AuthKey_P384.p8"
+    write_key(other_curve, ec.SECP384R1())
+    # A typo in the file name, the folder instead of the file, an empty download, the wrong file.
+    for wrong_path in [tmp_path / "AuthKey_TYPO.p8", tmp_path, empty, certificate, other_curve]:
+        settings = replace(settings, apple_private_path=str(wrong_path))
         assert settings.capabilities()["appleMusic"] is False
         with TestClient(create_app(settings)) as client:
             assert client.get("/api/session").json()["capabilities"]["appleMusic"] is False
@@ -1416,17 +1560,18 @@ def test_apple_music_is_offered_only_when_the_key_file_exists(tmp_path):
             assert response.json()["message"].startswith("Configure Apple Music")
 
 
-def test_a_key_file_that_cant_be_checked_leaves_apple_music_off(tmp_path, monkeypatch):
+def test_a_key_file_the_backend_cant_read_leaves_apple_music_off(tmp_path, monkeypatch):
     settings, key_path = apple_settings(tmp_path)
-    is_file = Path.is_file
+    read_bytes = Path.read_bytes
 
     def denied(path):
-        # As Path.is_file does for a key in a folder the backend may not search.
+        # As for a key in a folder the backend may not search, or owned by another user.
         if path == key_path:
             raise PermissionError(13, "Permission denied")
-        return is_file(path)
+        return read_bytes(path)
 
-    monkeypatch.setattr(Path, "is_file", denied)
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    settings = replace(settings)
     assert settings.capabilities()["appleMusic"] is False
     with TestClient(create_app(settings)) as client:
         response = client.get("/api/session")
@@ -1438,8 +1583,7 @@ def test_a_missing_key_file_is_logged_at_startup_without_its_path(tmp_path, capl
     settings, key_path = apple_settings(tmp_path)
     create_app(settings)
     assert "Apple Music is off" not in caplog.text
-    settings.apple_private_path = str(tmp_path / "AuthKey_TYPO.p8")
-    create_app(settings)
+    create_app(replace(settings, apple_private_path=str(tmp_path / "AuthKey_TYPO.p8")))
     assert "Apple Music is off" in caplog.text
     assert str(tmp_path) not in caplog.text
 
@@ -1447,7 +1591,7 @@ def test_a_missing_key_file_is_logged_at_startup_without_its_path(tmp_path, capl
 def test_a_key_path_starting_with_a_tilde_is_in_the_home_folder(tmp_path, monkeypatch):
     settings, key_path = apple_settings(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
-    settings.apple_private_path = "~/" + key_path.name
+    settings = replace(settings, apple_private_path="~/" + key_path.name)
     assert settings.capabilities()["appleMusic"] is True
     with TestClient(create_app(settings)) as client:
         client.get("/api/session")
@@ -1467,11 +1611,10 @@ def test_apple_tokens_limit_the_browser_origin_and_reuse_the_server_token(tmp_pa
         # MusicKit keeps its token for the life of the page; server calls renew hourly.
         assert claims(browser)["exp"] - claims(browser)["iat"] == 30 * 86400
         assert claims(server)["exp"] - claims(server)["iat"] == 3600
-        # Without the key file nothing new can be signed, but the server token already signed
-        # is still served, so a publish in progress isn't stopped.
+        # The key is read once, at startup, so removing its file changes nothing until a restart.
         key_path.unlink()
         assert providers.developer_token() == server
-        assert client.get("/api/auth/apple/developer-token").status_code == 503
+        assert client.get("/api/auth/apple/developer-token").status_code == 200
 
 
 @pytest.fixture
@@ -2663,18 +2806,7 @@ def test_recognition_asks_to_reconnect_when_authorization_expires_mid_lookup(rec
 @pytest.mark.parametrize("service", ["spotify", "apple-music"])
 def test_album_offers_only_tracks_playable_in_the_users_market(setup, service):
     app, client = setup
-    raw, _ = app.state.store.create(
-        {
-            "service": service,
-            "access_token": "access",
-            "refresh_token": "refresh",
-            "expires": time.time() + 3600,
-            "user_token": "apple",
-            "storefront": "us",
-        }
-    )
-    client.cookies.set(COOKIE, raw)
-    app.state.providers.developer_token = lambda: "developer"
+    connect_service(app, client, service)
     markets = []
 
     def upstream(request):
@@ -2712,11 +2844,125 @@ def test_album_offers_only_tracks_playable_in_the_users_market(setup, service):
         assert markets == ["from_token"]
 
 
+def connect_catalog(app, client, service, body):
+    """Connect a session to service, whose catalog answers every request with body."""
+    connect_service(app, client, service)
+    app.state.providers.http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body))
+    )
+
+
+@pytest.mark.parametrize(
+    "service, path, body",
+    [
+        ("spotify", "/api/albums/album1", {"id": "album1", "name": "Nevermind"}),
+        ("spotify", "/api/albums/album1", {"id": "album1", "tracks": {"items": []}}),
+        ("spotify", "/api/albums/album1", {"id": "album1", "name": "N", "tracks": {"items": [7]}}),
+        ("spotify", "/api/albums/album1", {"id": "album1", "name": "N", "tracks": {"next": 7}}),
+        ("apple-music", "/api/albums/album1", {"data": [{"id": "album1"}]}),
+        ("apple-music", "/api/albums/album1", {"data": {"id": "album1"}}),
+        ("spotify", "/api/albums/search?q=nevermind", {"albums": [{"id": "album1"}]}),
+        ("apple-music", "/api/albums/search?q=nevermind", {"results": {"albums": {"data": [{}]}}}),
+        ("spotify", "/api/tracks/search?q=teen+spirit", {"tracks": {"items": [{"name": "x"}]}}),
+        ("apple-music", "/api/tracks/search?q=teen+spirit", {"results": {"songs": "none"}}),
+        ("spotify", "/api/albums/album1", {"id": 5, "name": "N", "tracks": {"items": []}}),
+        (
+            "spotify",
+            "/api/albums/search?q=nevermind",
+            {"albums": {"items": [{"id": 123, "name": "N"}]}},
+        ),
+        (
+            "apple-music",
+            "/api/tracks/search?q=teen+spirit",
+            {
+                "results": {
+                    "songs": {
+                        "data": [
+                            {
+                                "id": "song1",
+                                "type": "songs",
+                                "attributes": {"name": None, "playParams": {"id": "song1"}},
+                            }
+                        ]
+                    }
+                }
+            },
+        ),
+    ],
+    ids=[
+        "album-without-tracks",
+        "album-without-name",
+        "album-track-not-an-object",
+        "album-next-page-not-a-url",
+        "apple-album-without-relationships",
+        "apple-album-data-not-a-list",
+        "album-search-albums-not-an-object",
+        "apple-album-search-result-without-attributes",
+        "song-search-result-without-id",
+        "apple-song-search-songs-not-an-object",
+        "album-id-not-text",
+        "album-search-id-not-text",
+        "apple-song-search-name-not-text",
+    ],
+)
+def test_a_catalog_response_missing_what_it_should_hold_is_a_provider_error(
+    setup, service, path, body
+):
+    app, client = setup
+    connect_catalog(app, client, service, body)
+    response = client.get(path)
+    assert response.status_code == 502
+    assert response.json()["code"] == "provider_error"
+
+
+@pytest.mark.parametrize(
+    "storefront",
+    [{}, {"id": 143441}, {"id": None}, {"id": ""}],
+    ids=["missing", "number", "null", "empty"],
+)
+def test_a_storefront_reply_without_a_text_id_is_a_provider_error(tmp_path, storefront):
+    settings, _ = apple_settings(tmp_path)
+    with TestClient(create_app(settings)) as client:
+        client.get("/api/session")
+        client.app.state.providers.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json={"data": [storefront]})
+            )
+        )
+        response = client.post(
+            "/api/auth/apple/session",
+            json={"musicUserToken": "music-user-token-123456"},
+            headers=csrf(client),
+        )
+        assert response.status_code == 502
+        assert response.json()["code"] == "provider_error"
+        assert client.get("/api/session").json()["authenticated"] is False
+
+
 def test_catalog_search_failure_keeps_the_identification_for_review(recognition):
     client, model = recognition
     model.reply = IDENTIFIED
     client.app.state.providers.http = httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(429, json={}))
+    )
+    response = recognize(client)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["candidates"] == []
+    assert body["selected"] is None
+    assert body["evidence"] == "Nirvana — Nevermind"
+    assert len(model.calls) == 1
+
+
+def test_a_search_result_whose_album_id_isnt_text_keeps_the_identification(recognition):
+    client, model = recognition
+    model.reply = IDENTIFIED
+    client.app.state.providers.http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, json={"albums": {"items": [{"id": 123, "name": "Nevermind"}]}}
+            )
+        )
     )
     response = recognize(client)
     assert response.status_code == 200

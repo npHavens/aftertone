@@ -2,7 +2,7 @@
 name = "aftertone-backend"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "httpx>=0.28,<1", "cryptography>=44", "PyJWT[crypto]>=2.10,<3", "Pillow>=11", "python-multipart>=0.0.20", "google-genai>=1.0,<2", "python-dotenv>=1"]
+dependencies = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "anyio>=4,<5", "httpx>=0.28,<1", "cryptography>=44", "PyJWT[crypto]>=2.10,<3", "Pillow>=11", "python-multipart>=0.0.20", "google-genai>=1.0,<2", "python-dotenv>=1"]
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-asyncio>=0.25", "ruff>=0.12", "mypy>=1.15,<2"]

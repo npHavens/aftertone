@@ -9,11 +9,14 @@ import secrets
 import sqlite3
 import time
 from collections.abc import Hashable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, NotRequired, Self, TypedDict
 
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from dotenv import load_dotenv
 
 ServiceName = Literal["spotify", "apple-music"]
@@ -104,9 +107,32 @@ class Problem(Exception):
         self.retry_after: float | None = None
 
 
-@dataclass
+def load_apple_key(path: str) -> ec.EllipticCurvePrivateKey | None:
+    """Read and parse the Apple Music signing key at path, or return None if it can't sign.
+
+    ES256 needs a P-256 private key in PEM, as Apple's .p8 download is. A leading ~ means the
+    home folder. Why a file can't be used is never returned, so it can't reach a log.
+    """
+    if not path:
+        return None
+    try:
+        key = serialization.load_pem_private_key(Path(path).expanduser().read_bytes(), None)
+    except (OSError, RuntimeError, TypeError, ValueError, UnsupportedAlgorithm):
+        # A missing or unreadable file, a ~ with no home folder, a key that needs a password,
+        # or a file that isn't a private key in PEM.
+        return None
+    if isinstance(key, ec.EllipticCurvePrivateKey) and isinstance(key.curve, ec.SECP256R1):
+        return key
+    return None
+
+
+@dataclass(frozen=True)
 class Settings:
-    """Local configuration; env() reads it from the environment and backend/.env."""
+    """Local configuration; env() reads it from the environment and backend/.env.
+
+    Frozen, so apple_signing_key always matches apple_private_path. Use dataclasses.replace()
+    for a variant, which loads the key again.
+    """
 
     origin: str = "http://127.0.0.1:3000"
     redirect: str = "http://127.0.0.1:3000/api/auth/spotify/callback"
@@ -121,6 +147,15 @@ class Settings:
     vertex_verified: bool = False
     store_path: str = ".local/aftertone.sqlite3"
     ttl: int = 86400
+    # Read from apple_private_path once, when the settings are built; None if it can't sign.
+    apple_signing_key: ec.EllipticCurvePrivateKey | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        """Load the Apple Music signing key, so no request reads the key file."""
+        # The one field set after construction; a frozen dataclass allows it only this way.
+        object.__setattr__(self, "apple_signing_key", load_apple_key(self.apple_private_path))
 
     @classmethod
     def env(cls) -> Self:
@@ -142,19 +177,6 @@ class Settings:
             ttl=int(os.getenv("SESSION_TTL_SECONDS", "86400")),
         )
 
-    @property
-    def apple_key_path(self) -> Path:
-        """The Apple Music signing key's file, with a leading ~ meaning the home folder."""
-        return Path(self.apple_private_path).expanduser()
-
-    def apple_key_available(self) -> bool:
-        """Return whether the Apple Music signing key's file exists, or False if it can't tell."""
-        try:
-            return self.apple_key_path.is_file()
-        except (OSError, RuntimeError):
-            # A folder the backend may not search, or a ~ with no home folder to expand to.
-            return False
-
     def capabilities(self) -> Capabilities:
         """Report which features are configured."""
         key = bool(self.encryption_key)
@@ -162,10 +184,10 @@ class Settings:
             "spotify": key
             and bool(self.spotify_id)
             and self.redirect == self.origin + "/api/auth/spotify/callback",
-            # A missing key file would fail every token, so Apple Music isn't offered without it.
+            # Without a usable signing key every token would fail, so Apple Music isn't offered.
             "appleMusic": key
-            and all([self.apple_team, self.apple_key, self.apple_private_path])
-            and self.apple_key_available(),
+            and all([self.apple_team, self.apple_key])
+            and self.apple_signing_key is not None,
             "recognition": bool(
                 self.project and self.location and self.model and self.vertex_verified
             ),
