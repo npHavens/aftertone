@@ -8,7 +8,7 @@ import os
 import secrets
 import sqlite3
 import time
-from collections.abc import Hashable, Iterable
+from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, NotRequired, Self, TypedDict, cast
@@ -64,12 +64,14 @@ class SessionData(TypedDict, total=False):
     connections holds the credentials of every service the session has connected. service is
     the active one, which catalog lookups and publishing use; the session counts as connected
     only while connections holds it. oauth holds a Spotify sign-in that hasn't reached its
-    callback yet.
+    callback yet. scope is the public recovery scope that connecting a service carries to the
+    rotated session; see session_scope().
     """
 
     service: ServiceName
     connections: Connections
     oauth: OAuthState
+    scope: str
 
 
 class Session(TypedDict):
@@ -224,6 +226,16 @@ def connected_services(data: SessionData) -> list[ServiceName]:
     return [service for service in SERVICE_ORDER if service in connections]
 
 
+def session_scope(session: Session) -> str:
+    """Return the session's stable, non-secret scope for the browser's recovery storage.
+
+    It's derived from the session's ID until a connect rotates the session, which stores it in
+    the new session's data, so it stays the same until the user disconnects or the session
+    expires. Sessions saved before the scope was stored keep the value derived from their ID.
+    """
+    return session["data"].get("scope") or Store.digest("public-scope:" + session["id"])
+
+
 def active_service_connected(data: SessionData) -> bool:
     """Return whether the session's active service is one it has connected."""
     return data.get("service") in connected_services(data)
@@ -367,6 +379,42 @@ class Store:
         self.db.execute(
             "UPDATE sessions SET data=? WHERE id=?", (self.encrypt(session["data"]), session["id"])
         )
+
+    def update_data(self, sid: str, change: Callable[[SessionData], None]) -> SessionData | None:
+        """Apply change to a live session's stored data and save it, all in one step.
+
+        Nothing can run between the read and the write, so a writer that changes only its own
+        fields never undoes another request's change. Returns the changed data, or None if the
+        session expired or was deleted.
+        """
+        session = self.get_by_id(sid)
+        if session is None:
+            return None
+        change(session["data"])
+        self.save(session)
+        return session["data"]
+
+    def rotate(self, sid: str, data: SessionData) -> tuple[str, Session]:
+        """Replace a session with a new one holding data, and return the new cookie value.
+
+        Connecting a service rotates the session. Its publish operations move to the new session,
+        expiring no sooner than it does, so a publish that needs attention, and its idempotency
+        key, survive; only the old session itself is deleted.
+        """
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            raw, session = self.create(data)
+            self.db.execute(
+                "UPDATE operations SET owner=?, expires=MAX(expires, ?) WHERE owner=?",
+                (session["id"], time.time() + self.settings.ttl, sid),
+            )
+            self.db.execute("DELETE FROM sessions WHERE id=?", (sid,))
+            self.db.execute("COMMIT")
+        except Exception:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+        return raw, session
 
     def delete(self, sid: str) -> None:
         """Delete a session and its publish operations."""

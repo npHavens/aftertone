@@ -10,7 +10,7 @@ from collections.abc import Coroutine, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Any, TypedDict, TypeVar
+from typing import Any, Literal, TypedDict, TypeVar, overload
 from urllib.parse import urlparse
 
 import anyio
@@ -132,28 +132,31 @@ def not_connected() -> Problem:
     return Problem("unauthenticated", "Connect your music service to continue.", 401)
 
 
-def spotify_credentials(session: Session) -> SpotifyCredentials:
-    """Return the Spotify credentials of a session whose active service is Spotify.
+def session_expired() -> Problem:
+    """Return the Problem for a session that expired or was deleted while a request used it."""
+    return Problem("unauthenticated", "Your session expired. Reconnect your music service.", 401)
 
-    Raises not_connected() when Spotify isn't the active service or has no credentials.
+
+@overload
+def credentials(session: Session, service: Literal["spotify"]) -> SpotifyCredentials: ...
+
+
+@overload
+def credentials(session: Session, service: Literal["apple-music"]) -> AppleMusicCredentials: ...
+
+
+def credentials(
+    session: Session, service: ServiceName
+) -> SpotifyCredentials | AppleMusicCredentials:
+    """Return the credentials of service, which must be the session's active service.
+
+    Raises not_connected() when service isn't active or the session has no credentials for it.
     """
     data = session["data"]
-    credentials = data.get("connections", {}).get("spotify")
-    if data.get("service") != "spotify" or credentials is None:
+    connection = data.get("connections", {}).get(service)
+    if data.get("service") != service or connection is None:
         raise not_connected()
-    return credentials
-
-
-def apple_credentials(session: Session) -> AppleMusicCredentials:
-    """Return the Apple Music credentials of a session whose active service is Apple Music.
-
-    Raises not_connected() when Apple Music isn't the active service or has no credentials.
-    """
-    data = session["data"]
-    credentials = data.get("connections", {}).get("apple-music")
-    if data.get("service") != "apple-music" or credentials is None:
-        raise not_connected()
-    return credentials
+    return connection
 
 
 def invalid_response() -> Problem:
@@ -436,9 +439,7 @@ class Providers:
         """Reload the session's data from the store, picking up a token another call refreshed."""
         current = self.store.get_by_id(session["id"])
         if not current:
-            raise Problem(
-                "unauthenticated", "Your session expired. Reconnect your music service.", 401
-            )
+            raise session_expired()
         session["data"] = current["data"]
         return current["data"]
 
@@ -453,7 +454,7 @@ class Providers:
             async with self.refresh_lock:
                 # Re-read under the lock so concurrent calls see a token another call refreshed.
                 self.current_data(session)
-                spotify = spotify_credentials(session)
+                spotify = credentials(session, "spotify")
                 if spotify["expires"] <= time.time() + 60:
                     # Spotify can rotate the refresh token, and only its reply carries the new
                     # one. Cancelling the caller, such as a publish, mid-refresh would lose it
@@ -469,7 +470,7 @@ class Providers:
             base = "https://api.music.apple.com"
             headers = {
                 "Authorization": "Bearer " + self.developer_token(),
-                "Music-User-Token": apple_credentials(session)["user_token"],
+                "Music-User-Token": credentials(session, "apple-music")["user_token"],
             }
         if path.startswith("https://"):
             if urlparse(path).netloc != urlparse(base).netloc:
@@ -484,8 +485,10 @@ class Providers:
     ) -> SpotifyCredentials:
         """Exchange the Spotify refresh token for a new access token, and save and return both.
 
-        Only the session's Spotify connection changes: the session is read again just before
-        it's saved, so anything another request saved while the refresh was in flight stays.
+        Only the session's Spotify connection changes, so anything another request saved while
+        the refresh was in flight stays. Raises session_expired() if the session ended meanwhile.
+        A connect, which replaces the session, waits for the refresh_lock a refresh holds, so it
+        carries the new tokens over.
         """
         try:
             token = await self.send(
@@ -511,10 +514,14 @@ class Providers:
             "expires": time.time() + token["expires_in"],
             "refresh_token": token.get("refresh_token", spotify["refresh_token"]),
         }
-        # No await between this read and the save, so no other request's save can fall between.
-        data = self.current_data(session)
-        data.setdefault("connections", {})["spotify"] = refreshed
-        self.store.save(session)
+
+        def keep_refreshed(data: SessionData) -> None:
+            data.setdefault("connections", {})["spotify"] = refreshed
+
+        current = self.store.update_data(session["id"], keep_refreshed)
+        if current is None:
+            raise session_expired()
+        session["data"] = current
         return refreshed
 
     def album_shape(self, item: ProviderJSON, service: ServiceName) -> ProviderAlbum:
@@ -584,7 +591,7 @@ class Providers:
             result = await self.request(
                 session,
                 "GET",
-                "/v1/catalog/" + apple_credentials(session)["storefront"] + "/search",
+                "/v1/catalog/" + credentials(session, "apple-music")["storefront"] + "/search",
                 params={"term": q, "types": "albums", "limit": 10, "offset": offset},
             )
             with reading_response("apple-music album search"):
@@ -624,7 +631,7 @@ class Providers:
             result = await self.request(
                 session,
                 "GET",
-                "/v1/catalog/" + apple_credentials(session)["storefront"] + "/search",
+                "/v1/catalog/" + credentials(session, "apple-music")["storefront"] + "/search",
                 params={"term": q, "types": "songs", "limit": limit},
                 timeout=timeout,
             )
@@ -669,10 +676,9 @@ class Providers:
             with reading_response("spotify album"):
                 page = item["tracks"]
         else:
+            storefront = credentials(session, "apple-music")["storefront"]
             result = await self.request(
-                session,
-                "GET",
-                "/v1/catalog/" + apple_credentials(session)["storefront"] + "/albums/" + album_id,
+                session, "GET", "/v1/catalog/" + storefront + "/albums/" + album_id
             )
             if not result.get("data"):
                 raise Problem("catalog_miss", "Album unavailable in your storefront.", 404)
@@ -753,7 +759,7 @@ class Providers:
         Raises unavailable_track for the earliest track the storefront's catalog no longer
         offers as a playable song. The lookup leaves out IDs it doesn't have.
         """
-        path = "/v1/catalog/" + apple_credentials(session)["storefront"] + "/songs"
+        path = "/v1/catalog/" + credentials(session, "apple-music")["storefront"] + "/songs"
         # One batch at a time: a playlist has at most 500 tracks, so this is two requests at most.
         for start in range(0, len(ids), APPLE_SONG_BATCH):
             batch = ids[start : start + APPLE_SONG_BATCH]
