@@ -8,6 +8,9 @@
 **/.env*
 **/*.p8
 **/*.pem
+**/*.key
+**/*credentials*.json
+**/*-key.json
 **/*.sqlite*
 **/__pycache__
 **/.DS_Store

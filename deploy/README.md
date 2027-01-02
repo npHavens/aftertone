@@ -16,6 +16,27 @@ Sessions and publish records are SQLite in the backend instance's memory. That d
 - **At most one backend instance.** A second one wouldn't know the first one's sessions or publish records.
 - **No minimum instance.** Cloud Run stops an idle instance, usually within 15 minutes, and a deploy replaces it. Either one signs everyone out of their music service and forgets publish records. If that happens during a publish, check the music library before publishing again. Moving the store to Firestore is the later fix.
 
+## Phase 0: see what it costs
+
+Cloud Billing can export every charge to BigQuery, where a query shows cost by project and service. Do this before the first deploy.
+
+**Where should it live?** Recommended: a small project of its own, here called `nhs-ops`. Google recommends a separate project too. Billing data covers the whole billing account, so keeping it in `nhs-aftertone` would show it to anyone given access to this app's project, and would tie it to this app's lifetime. Nick decides this before running anything.
+
+1. Create the project and dataset. The project ID must be unused anywhere in Google Cloud, so it may need a suffix.
+
+   ```sh
+   export OPS_PROJECT=nhs-ops
+   gcloud projects create $OPS_PROJECT --organization=YOUR_ORGANIZATION_ID
+   gcloud billing projects link $OPS_PROJECT --billing-account=YOUR_BILLING_ACCOUNT_ID
+   gcloud services enable bigquery.googleapis.com --project=$OPS_PROJECT
+   bq --location=US mk --dataset ${OPS_PROJECT}:billing_export
+   ```
+
+2. In the console, open **Billing → Billing export → BigQuery export**. Enable **Standard usage cost** with that project and dataset. The detailed export adds cost per resource and can wait.
+3. Leave `billing-export-bigquery@system.gserviceaccount.com` in the dataset's permissions. It writes the data.
+
+Use the `US` multi-region, which can't be changed later. A multi-region dataset also receives the current and previous month, within about five days; a regional one starts empty. Turned on by 2027-01-31, it will include December 2026. At this size, storage and queries should stay within BigQuery's free tier.
+
 ## 1. Set up the project
 
 Run everything from the repository root, on an up-to-date `main`, in one terminal, because later steps reuse these variables.
@@ -43,13 +64,13 @@ gcloud artifacts repositories create aftertone --project=$PROJECT --location=$RE
 gcloud auth configure-docker $REGION-docker.pkg.dev
 
 export TAG=$(git rev-parse HEAD)
-docker buildx build --platform linux/amd64 --load --tag $REGISTRY/gateway:$TAG .
-docker buildx build --platform linux/amd64 --load --tag $REGISTRY/backend:$TAG backend
+git archive HEAD | docker buildx build --platform linux/amd64 --load --tag $REGISTRY/gateway:$TAG -
+git archive HEAD:backend | docker buildx build --platform linux/amd64 --load --tag $REGISTRY/backend:$TAG -
 docker push $REGISTRY/gateway:$TAG
 docker push $REGISTRY/backend:$TAG
 ```
 
-Cloud Run needs `linux/amd64`, which an Apple silicon Mac doesn't build by default. The `.dockerignore` files list what a build may see, so `.env` files, keys and local data stay out of the images.
+Cloud Run needs `linux/amd64`, which an Apple silicon Mac doesn't build by default. `git archive` sends only committed files, so each image matches the commit in its tag, and `.env` files, keys and local data stay out.
 
 ## 3. Create the service accounts
 
@@ -238,7 +259,7 @@ From then on the `run.app` address still loads, but the backend rejects everythi
 
 ## Deploys from GitHub
 
-[`deploy.yml`](../.github/workflows/deploy.yml) builds `main`, tests the images, pushes them and updates both services. It starts only by hand (**Actions → Deploy → Run workflow**) and stops with an explanation until this section is done. It uses Workload Identity Federation: GitHub proves which workflow is running, and Google returns short-lived access, so there's no key to store or leak. [`deploy-images.yml`](../.github/workflows/deploy-images.yml) is separate. It builds and tests the images on pull requests that change them, with no cloud access.
+[`deploy.yml`](../.github/workflows/deploy.yml) builds `main`, tests the images, pushes them and updates both services. It starts only by hand (**Actions → Deploy → Run workflow**) and stops with an explanation until this section is done. Each run also asks you to confirm that nobody is creating a playlist, because it replaces the backend. It uses Workload Identity Federation: GitHub proves which workflow is running, and Google returns short-lived access, so there's no key to store or leak. [`deploy-images.yml`](../.github/workflows/deploy-images.yml) is separate. It builds and tests the images on pull requests that change them, with no cloud access.
 
 ```sh
 export DEPLOY_SA=aftertone-deployer@$PROJECT.iam.gserviceaccount.com
@@ -277,7 +298,7 @@ Neither variable is secret. Wait about five minutes before the first run. `12506
 
 ## Undo and stop
 
-- **Roll back a service:** `gcloud run revisions list --service=aftertone-gateway`, then `gcloud run services update-traffic aftertone-gateway --to-revisions=REVISION=100`, both with `--project` and `--region`. Later deploys get no traffic until you run `update-traffic` with `--to-latest`.
+- **Roll back a service:** `gcloud run revisions list --service=aftertone-gateway`, then `gcloud run services update-traffic aftertone-gateway --to-revisions=REVISION=100`, both with `--project` and `--region`. After that, a manual deploy gets no traffic until you run `update-traffic` with `--to-latest`. The Deploy workflow does that itself.
 - **Remove a person:** remove them from the group.
 - **Shut everyone out:** remove the group's IAP access with `gcloud iap web remove-iam-policy-binding` and the flags that added it.
 - **Take it down:** `gcloud run services delete` for both services. The secrets and images stay.
@@ -295,24 +316,3 @@ Estimated from Google's `us-central1` list prices on 2027-01-01, for a handful o
 | Gemini on Vertex    | Per token, the same as running locally                                          | Depends on use   |
 
 Cloud Run's free 180,000 vCPU-seconds a month cover about 25 hours of requests, because a request keeps both services busy. The free amounts are shared by every project on the billing account. Old images add up slowly: delete them now and then with `gcloud artifacts docker images delete`.
-
-## Phase 0: see what it costs
-
-Cloud Billing can export every charge to BigQuery, where a query shows cost by project and service. Do this before the first deploy.
-
-**Where should it live?** Recommended: a small project of its own, here called `nhs-ops`. Google recommends a separate project too. Billing data covers the whole billing account, so keeping it in `nhs-aftertone` would show it to anyone given access to this app's project, and would tie it to this app's lifetime. Nick decides this before running anything.
-
-1. Create the project and dataset. The project ID must be unused anywhere in Google Cloud, so it may need a suffix.
-
-   ```sh
-   export OPS_PROJECT=nhs-ops
-   gcloud projects create $OPS_PROJECT --organization=YOUR_ORGANIZATION_ID
-   gcloud billing projects link $OPS_PROJECT --billing-account=YOUR_BILLING_ACCOUNT_ID
-   gcloud services enable bigquery.googleapis.com --project=$OPS_PROJECT
-   bq --location=US mk --dataset ${OPS_PROJECT}:billing_export
-   ```
-
-2. In the console, open **Billing → Billing export → BigQuery export**. Enable **Standard usage cost** with that project and dataset. The detailed export adds cost per resource and can wait.
-3. Leave `billing-export-bigquery@system.gserviceaccount.com` in the dataset's permissions. It writes the data.
-
-Use the `US` multi-region, which can't be changed later. A multi-region dataset also receives the current and previous month, within about five days; a regional one starts empty. Turned on by 2027-01-31, it will include December 2026. At this size, storage and queries should stay within BigQuery's free tier.

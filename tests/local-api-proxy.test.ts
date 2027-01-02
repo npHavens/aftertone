@@ -187,24 +187,47 @@ test('calls a Cloud Run backend with an identity token made for it', async (t) =
 
 test('reports the backend unavailable without calling it when no identity token is issued', async (t) => {
   onCloudRun(t);
-  const requested: string[] = [];
 
-  const upstream = (async (url) => {
-    requested.push(String(url));
+  const refused = async () => new Response('not found', { status: 404 });
 
-    return new Response('not found', { status: 404 });
-  }) as typeof fetch;
+  const unreachable = async () => {
+    throw new Error('connection refused');
+  };
 
-  const result = await proxyLocalApi(
-    new Request('https://aftertone.example/api/session'),
-    ['session'],
-    cloudRunBackend,
-    upstream,
-  );
+  for (const metadataServer of [refused, unreachable]) {
+    const requested: string[] = [];
 
-  assert.equal(result.status, 503);
-  assert.equal((await result.json()).code, 'BACKEND_UNAVAILABLE');
-  assert.equal(requested.length, 1);
+    const upstream = (async (url) => {
+      requested.push(new URL(String(url)).hostname);
+
+      return metadataServer();
+    }) as typeof fetch;
+
+    const session = await proxyLocalApi(
+      new Request('https://aftertone.example/api/session'),
+      ['session'],
+      cloudRunBackend,
+      upstream,
+    );
+
+    assert.equal(session.status, 503);
+
+    assert.deepEqual(await session.json(), {
+      code: 'BACKEND_UNAVAILABLE',
+      message: 'Aftertone is not responding. Try again in a moment.',
+      retryable: true,
+    });
+
+    const signIn = await proxyLocalApi(
+      new Request('https://aftertone.example/api/auth/spotify/login'),
+      ['auth', 'spotify', 'login'],
+      cloudRunBackend,
+      upstream,
+    );
+
+    assert.equal(signIn.headers.get('location'), '/?connection=unavailable');
+    assert.deepEqual(requested, ['metadata.google.internal', 'metadata.google.internal']);
+  }
 });
 
 test('accepts only HTTPS run.app backends on Cloud Run, and none elsewhere', async (t) => {

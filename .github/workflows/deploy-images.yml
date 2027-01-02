@@ -4,16 +4,28 @@ name: Deploy images
 # no secrets or cloud access; deploy.yml does the deploying.
 on:
   pull_request:
+    # Everything the images contain, plus what builds and tests them. Keep this in step with the
+    # two .dockerignore lists.
     paths:
       - Dockerfile
       - .dockerignore
-      - backend/Dockerfile
-      - backend/.dockerignore
-      - deploy/**
+      - app/**
+      - components/**
+      - hooks/**
+      - lib/**
+      - public/**
+      - types/**
+      - next.config.ts
       - package.json
       - package-lock.json
+      - postcss.config.mjs
+      - tsconfig.json
+      - backend/Dockerfile
+      - backend/.dockerignore
+      - backend/app/**
       - backend/pyproject.toml
       - backend/uv.lock
+      - deploy/**
       - .github/workflows/deploy-images.yml
   workflow_dispatch:
 
@@ -38,7 +50,9 @@ jobs:
         run: |
           mkdir -p .claude backend/.local
           touch .env.local app/.env lib/decoy.p8 .claude/decoy.json
+          touch lib/decoy.key lib/decoy-key.json public/decoy-credentials.json
           touch backend/.env backend/app/.env backend/app/decoy.p8 backend/.local/decoy.sqlite3
+          touch backend/app/decoy.key backend/app/decoy-key.json backend/app/decoy-credentials.json
       - name: Check that the builds can't see them
         run: |
           docker build --target build --tag gateway-build .

@@ -6,6 +6,13 @@ name: Deploy
 # settings, secrets and access stay as the runbook's commands left them.
 on:
   workflow_dispatch:
+    inputs:
+      nobody_is_publishing:
+        description: >-
+          Nobody is creating a playlist right now. Replacing the backend signs everyone out and
+          erases its publish records, so publishing again afterwards could make a duplicate.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,6 +32,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Stop unless nobody is publishing
+        if: ${{ !inputs.nobody_is_publishing }}
+        run: |
+          echo "::error::Nothing was deployed. Run it again and tick the box once nobody is creating a playlist."
+          exit 1
       - name: Explain why this can't deploy
         if: >-
           github.ref != 'refs/heads/main' ||
@@ -60,12 +72,16 @@ jobs:
       - run: docker push "$REGISTRY/gateway:$GITHUB_SHA"
       - run: docker push "$REGISTRY/backend:$GITHUB_SHA"
       # The backend first, because a new gateway may call routes only the new backend has.
-      # Replacing the backend's instance signs everyone out.
+      # Traffic goes to the latest revision explicitly, because a rollback pins it to an older one.
       - name: Deploy the backend
         run: >-
           gcloud run services update aftertone-backend --project="$PROJECT" --region="$REGION"
-          --image="$REGISTRY/backend:$GITHUB_SHA"
+          --image="$REGISTRY/backend:$GITHUB_SHA" &&
+          gcloud run services update-traffic aftertone-backend --project="$PROJECT"
+          --region="$REGION" --to-latest
       - name: Deploy the gateway
         run: >-
           gcloud run services update aftertone-gateway --project="$PROJECT" --region="$REGION"
-          --image="$REGISTRY/gateway:$GITHUB_SHA"
+          --image="$REGISTRY/gateway:$GITHUB_SHA" &&
+          gcloud run services update-traffic aftertone-gateway --project="$PROJECT"
+          --region="$REGION" --to-latest
