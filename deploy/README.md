@@ -216,7 +216,20 @@ curl -s -o /dev/null -w '%{http_code}\n' $BACKEND_ORIGIN/api/session
 curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' $APP_ORIGIN/
 ```
 
-The backend must answer `403`, and the gateway must redirect to `accounts.google.com`. Then, signed in with an allowlisted Gmail account on a phone: scan an album photo, describe a playlist, and publish one playlist each on Spotify and Apple Music. An account outside the group must be refused.
+The backend must answer `403`, and the gateway must redirect to `accounts.google.com`.
+
+### Check who gets in
+
+Use a new private window for each account, and go in this order, so a failure points at one cause:
+
+1. **Your `nohandstack.com` account:** it must reach the app. If it's refused, check the group's IAP access, or wait if the group is new.
+2. **A Gmail account in the group:** it must reach the app too. If only this one fails, check the group's outside-member setting, the **External** audience and the custom OAuth client.
+3. **A Gmail account that isn't in the group:** it can sign in to Google, but must get Google's refusal page (a `403`) and never see Aftertone. If it gets in, shut everyone out (see [Undo and stop](#undo-and-stop)) before looking for the cause.
+4. **The Gmail account from check 2, after you remove it from the group:** keep reloading until it's refused, so you know how long removing someone takes. Then add it back.
+
+If you gave your own account access with `--member=user:`, remove that before check 1, or the check won't test the group. To see which account a browser is using, add `/?gcp-iap-mode=IDENTITY` to the app's address. To sign in again, add `/?gcp-iap-mode=CLEAR_LOGIN_COOKIE`.
+
+Then, with the allowlisted Gmail account on a phone: scan an album photo, describe a playlist, and publish one playlist each on Spotify and Apple Music.
 
 When something fails, the logs never contain tokens:
 
@@ -299,8 +312,8 @@ Neither variable is secret. Wait about five minutes before the first run. `12506
 ## Undo and stop
 
 - **Roll back a service:** `gcloud run revisions list --service=aftertone-gateway`, then `gcloud run services update-traffic aftertone-gateway --to-revisions=REVISION=100`, both with `--project` and `--region`. After that, a manual deploy gets no traffic until you run `update-traffic` with `--to-latest`. The Deploy workflow does that itself.
-- **Remove a person:** remove them from the group.
-- **Shut everyone out:** remove the group's IAP access with `gcloud iap web remove-iam-policy-binding` and the flags that added it.
+- **Remove a person:** remove them from the group, and from the Spotify dashboard's User Management if they're listed there. IAP checks access on every request, but Google says a group removal usually takes several minutes and can take hours.
+- **Shut everyone out:** remove the group's IAP access with `gcloud iap web remove-iam-policy-binding` and the flags that added it. This usually takes a few minutes, so it's also the faster way to cut off one person. Remove them from the group too, and wait a few hours before giving the group access again, or they may get back in.
 - **Take it down:** `gcloud run services delete` for both services. The secrets and images stay.
 
 ## What it costs
