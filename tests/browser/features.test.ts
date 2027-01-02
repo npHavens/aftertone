@@ -795,6 +795,60 @@ test('disconnecting after the session expired returns to signed out', async () =
   }
 });
 
+test('a finished publish can be disconnected, and its result is cleared', async () => {
+  const { page, context } = await connectionPage(async (route, path, state) => {
+    if (path === '/api/describe') {
+      await route.fulfill({ json: describedSongs() });
+    } else if (path === '/api/playlists') {
+      await route.fulfill({ json: completedPublish(2) });
+    } else if (path === '/api/session' && route.request().method() === 'DELETE') {
+      state.service = null;
+      await route.fulfill({ json: { disconnected: true } });
+    } else {
+      return false;
+    }
+
+    return true;
+  }, 'spotify');
+
+  try {
+    await describe(page);
+    await page.getByText('Morning song').waitFor();
+    await page.getByRole('button', { name: 'Make my playlist' }).click();
+    await page.getByRole('heading', { name: 'Back in rotation.' }).waitFor();
+    page.once('dialog', (dialog) => void dialog.accept());
+    await page.getByRole('button', { name: 'Disconnect' }).click();
+    await page.getByRole('button', { name: 'Connect Spotify' }).waitFor();
+    assert.equal(await page.getByRole('heading', { name: 'Back in rotation.' }).count(), 0);
+
+    assert.equal(
+      await page.evaluate(() => sessionStorage.getItem('aftertone.pending-publish.v1')),
+      null,
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test('a publish that is still processing keeps Disconnect disabled', async () => {
+  const { page, context } = await fixturePage(async (route, path) => {
+    if (path !== '/api/playlists' && path !== '/api/playlist-operations/pending-op') return false;
+    await route.fulfill({ json: { id: 'pending-op', status: 'processing', addedCount: 0 } });
+
+    return true;
+  });
+
+  try {
+    await confirmPhoto(page);
+    await page.getByRole('button', { name: 'Make my playlist' }).click();
+    await page.getByRole('heading', { name: 'Your mix is on its way.' }).waitFor();
+    // Disconnecting now would lose the way to check this publish.
+    assert.equal(await page.getByRole('button', { name: 'Disconnect' }).isDisabled(), true);
+  } finally {
+    await context.close();
+  }
+});
+
 test('an older session check never replaces a newer one', async () => {
   const held: Route[] = [];
   let checks = 0;

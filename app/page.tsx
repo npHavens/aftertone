@@ -229,6 +229,8 @@ export default function Home() {
       }
     }
 
+    // A finished publish's result belongs to the session that's now gone.
+    publisher.clear();
     scanner.reset();
     describer.reset();
 
@@ -320,7 +322,7 @@ export default function Home() {
                 {session?.authenticated && (
                   <button
                     className="text-button"
-                    disabled={locked}
+                    disabled={publisher.unfinished}
                     onClick={() => void disconnect()}
                   >
                     Disconnect

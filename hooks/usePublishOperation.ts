@@ -13,6 +13,11 @@ import {
 } from '@/lib/publish-recovery';
 import type { PlaylistOperation, Session } from '@/types';
 
+// A completed or failed publish is over: there's nothing left to check with this session.
+function finished(status: PlaylistOperation['status'] | undefined) {
+  return status === 'completed' || status === 'failed';
+}
+
 export function usePublishOperation(session: Session | null) {
   const scope = session?.authenticated
     ? `${session.service}:${session.sessionScope || session.csrfToken}`
@@ -184,9 +189,7 @@ export function usePublishOperation(session: Session | null) {
       !ready ||
       current.current?.scope !== scope ||
       request.current ||
-      (status !== 'completed' &&
-        status !== 'failed' &&
-        !(status === 'needs_attention' && acknowledged))
+      !(finished(status) || (status === 'needs_attention' && acknowledged))
     )
       return false;
     save(null);
@@ -201,6 +204,8 @@ export function usePublishOperation(session: Session | null) {
     busy,
     message: [message, storageWarning].filter(Boolean).join(' '),
     locked: !ready || !!pending,
+    // A publish still under way or needing a check keeps the session it has to be checked with.
+    unfinished: !ready || busy || (!!pending && !finished(pending.operation?.status)),
     publish,
     check,
     clear,
