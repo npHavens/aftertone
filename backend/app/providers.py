@@ -52,6 +52,9 @@ APPLE_BROWSER_TOKEN_LIFETIME = 30 * 86400
 # The most characters of a provider's error message that are logged, so one odd response can't
 # flood the log.
 ERROR_DETAIL_LIMIT = 200
+# What a catalog album ID may hold, since it goes into a request's path. It starts with a letter
+# or digit, so it can't be "." or "..", which would move the request up the path.
+CATALOG_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9.\-]*")
 # The fixed words in the paths the adapters call. Any other path segment, such as a catalog or
 # playlist ID or Apple's storefront, is logged as "*".
 PATH_WORDS = {
@@ -616,7 +619,7 @@ class Providers:
 
     async def album(self, session: Session, album_id: str) -> ProviderAlbum:
         """Return an album with its playable tracks, reading at most 100 pages of tracks."""
-        if not re.fullmatch(r"[A-Za-z0-9.\-]+", album_id):
+        if not CATALOG_ID.fullmatch(album_id):
             raise Problem("invalid_id", "Invalid catalog album ID.")
         service = session["data"]["service"]
         if service == "spotify":

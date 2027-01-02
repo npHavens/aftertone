@@ -790,6 +790,35 @@ def test_album_tracks_include_next_page(setup, service):
     assert len(paths) == 2
 
 
+@pytest.mark.parametrize("service", ["spotify", "apple-music"])
+@pytest.mark.parametrize(
+    "album_id",
+    [
+        # "." and ".." would move the provider request up the path, such as to /v1/.
+        "%2E",
+        "%2E%2E",
+        ".hidden",
+        "-flag",
+        "album%201",
+        "album1%3Bx",
+    ],
+)
+def test_an_album_id_that_isnt_one_is_refused_before_any_request(setup, service, album_id):
+    app, client = setup
+    connect_service(app, client, service)
+    requests = []
+
+    def upstream(request):
+        requests.append(request)
+        return httpx.Response(500)
+
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    response = client.get("/api/albums/" + album_id)
+    assert response.status_code == 400
+    assert response.json()["code"] == "invalid_id"
+    assert requests == []
+
+
 def test_spotify_expired_refresh_requests_reconnect_without_catalog_call(setup):
     app, client = setup
     session = connect(app, client)
