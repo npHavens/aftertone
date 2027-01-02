@@ -344,6 +344,9 @@ test('track exclusions affect publishing and choosing another match resets them'
     await page.getByRole('checkbox', { name: 'Include First song' }).uncheck();
     assert.equal(await page.getByRole('button', { name: 'Make my playlist' }).isDisabled(), true);
     await page.getByText('0 of 1 tracks selected', { exact: false }).waitFor();
+    // With no track chosen, the mix is still being reviewed, not ready to make.
+    const steps = page.getByRole('navigation', { name: 'Playlist creation steps' });
+    assert.equal(await steps.locator('.step.active').textContent(), '03Review matches');
     await page.getByRole('button', { name: 'Find another match' }).click();
     await page.getByLabel('Artist or album title').fill('Test artist');
     await page.getByRole('button', { name: 'Choose Test album by Test artist' }).click();
@@ -355,6 +358,7 @@ test('track exclusions affect publishing and choosing another match resets them'
     );
 
     assert.equal(await page.getByRole('button', { name: 'Make my playlist' }).isEnabled(), true);
+    assert.equal(await steps.locator('.step.active').textContent(), '04Make a playlist');
   } finally {
     await context.close();
   }

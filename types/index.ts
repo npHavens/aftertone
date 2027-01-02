@@ -102,11 +102,12 @@ export type DraftSong = DescribedSong & { id: string };
 // and useDescribedSongs each return one, so the summary doesn't branch on where songs came from.
 export interface PlaylistDraft {
   trackIds: string[];
-  // True while something still needs the user before the playlist can be made.
-  unresolved: boolean;
   hasDraft: boolean;
-  // The summary's first counter: albums for photos, songs to fix for a description.
-  tally: { count: number; label: string };
+  // True when the playlist can be made now: nothing is left to review, and it has 1 to
+  // maxPlaylistTracks tracks (lib/playlist-selection.ts).
+  ready: boolean;
+  // The summary's first counter: confirmed albums for photos, songs to fix for a description.
+  tally: number;
   // What the user should do next, under the publish button.
   help: string;
   reset: () => void;

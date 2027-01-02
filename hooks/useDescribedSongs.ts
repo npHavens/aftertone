@@ -1,7 +1,7 @@
 'use client';
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, errorMessage } from '@/lib/api';
-import { describedTrackIds, repeatedSongIds } from '@/lib/playlist-selection';
+import { describedDraft } from '@/lib/playlist-selection';
 import type {
   DescribedSize,
   DescribedSong,
@@ -43,22 +43,6 @@ const summarize = (result: DescribeResult, size: DescribedSize): DescribeSummary
 
 const withIds = (songs: DescribedSong[]): DraftSong[] =>
   songs.map((song) => ({ ...song, id: crypto.randomUUID() }));
-
-function describedHelp(
-  describing: boolean,
-  songCount: number,
-  missedCount: number,
-  toFix: number,
-): string {
-  if (describing) return 'Picking songs for your description…';
-  if (!songCount && missedCount)
-    return 'Search for a missed suggestion, or describe it differently.';
-  if (!songCount) return 'Describe what you want to hear to get song suggestions.';
-  if (toFix === 1) return 'Search for or remove the marked song.';
-  if (toFix) return `Search for or remove the ${toFix} marked songs.`;
-
-  return 'Your songs, in this order. Ready when you are.';
-}
 
 export function useDescribedSongs(csrf: string | undefined, sessionIdentity: string | null) {
   const [described, setDescribed] = useState<Described>(empty);
@@ -144,28 +128,17 @@ export function useDescribedSongs(csrf: string | undefined, sessionIdentity: str
     }));
 
   const { songs, missed, summary } = described;
-  // Songs without a track, or whose track an earlier song has, can't go into the playlist.
-  const repeated = repeatedSongIds(songs);
-  const toFix = songs.filter((song) => !song.track).length + repeated.size;
-  // A description whose suggestions all missed still needs a song found.
-  const unresolved = describing || toFix > 0 || !songs.length;
 
-  const draft: PlaylistDraft = {
-    trackIds: describedTrackIds(songs),
-    unresolved,
-    // Missed suggestions alone still make a review to finish.
-    hasDraft: !!songs.length || !!missed.length,
-    tally: { count: toFix, label: 'to fix' },
-    help: describedHelp(describing, songs.length, missed.length, toFix),
-    reset,
-  };
+  const draft = useMemo<PlaylistDraft & { repeated: Set<string> }>(
+    () => ({ ...describedDraft(songs, missed, describing), reset }),
+    [songs, missed, describing, reset],
+  );
 
   return {
     ...draft,
     songs,
     missed,
     summary,
-    repeated,
     describing,
     error,
     describe,

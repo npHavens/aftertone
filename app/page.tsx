@@ -40,9 +40,22 @@ declare global {
 const defaultPlaylistName = 'My rediscovered favorites';
 
 // The words that change with the selected tab.
-const sourceCopy: Record<PlaylistSource, { step: string; heading: string; clear: string }> = {
-  photos: { step: 'Add photos', heading: 'Give your shelf a spin.', clear: 'Clear photos' },
-  describe: { step: 'Describe a mix', heading: 'Say the word.', clear: 'Clear songs' },
+const sourceCopy: Record<
+  PlaylistSource,
+  { step: string; heading: string; clear: string; tally: string }
+> = {
+  photos: {
+    step: 'Add photos',
+    heading: 'Give your shelf a spin.',
+    clear: 'Clear photos',
+    tally: 'albums',
+  },
+  describe: {
+    step: 'Describe a mix',
+    heading: 'Say the word.',
+    clear: 'Clear songs',
+    tally: 'to fix',
+  },
 };
 
 // What Disconnect asks before it clears anything, or null when there's nothing to lose.
@@ -289,8 +302,8 @@ export default function Home() {
               className={
                 (index === 0 && !session?.authenticated) ||
                 (index === 1 && session?.authenticated && !draft.hasDraft && !publisher.pending) ||
-                (index === 2 && draft.hasDraft && draft.unresolved) ||
-                (index === 3 && ((draft.hasDraft && !draft.unresolved) || !!publisher.pending))
+                (index === 2 && draft.hasDraft && !draft.ready) ||
+                (index === 3 && (draft.ready || !!publisher.pending))
                   ? 'step active'
                   : 'step'
               }
@@ -586,8 +599,8 @@ export default function Home() {
               />
               <div className="mix-counts">
                 <div>
-                  <strong>{draft.tally.count.toString().padStart(2, '0')}</strong>
-                  <span>{draft.tally.label}</span>
+                  <strong>{draft.tally.toString().padStart(2, '0')}</strong>
+                  <span>{copy.tally}</span>
                 </div>
                 <div>
                   <strong>
@@ -604,13 +617,7 @@ export default function Home() {
               <button
                 className="button publish-button"
                 disabled={
-                  !session?.authenticated ||
-                  !draft.trackIds.length ||
-                  draft.trackIds.length > 500 ||
-                  draft.unresolved ||
-                  !name.trim() ||
-                  locked ||
-                  disconnecting
+                  !session?.authenticated || !draft.ready || !name.trim() || locked || disconnecting
                 }
                 onClick={() => void publisher.publish(name, draft.trackIds)}
               >
