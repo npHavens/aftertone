@@ -13,8 +13,10 @@ from email.utils import parsedate_to_datetime
 from typing import Any, TypedDict, TypeVar
 from urllib.parse import urlparse
 
+import anyio
 import httpx
 import jwt
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from .core import (
     Operation,
@@ -129,27 +131,47 @@ def invalid_response() -> Problem:
 
 
 @contextmanager
-def reading_response() -> Iterator[None]:
-    """Report a response the block can't read as provider_error, instead of a server error."""
+def reading_response(what: str) -> Iterator[None]:
+    """Report a reply the block can't read as provider_error, instead of a server error.
+
+    what names the reply in the log, such as "spotify album search". Only the error's class is
+    logged, never the reply.
+    """
     try:
         yield
     except MALFORMED_CATALOG_ERRORS as error:
+        logger.warning("Malformed %s reply (%s)", what, type(error).__name__)
         raise invalid_response() from error
+
+
+def catalog_text(value: object) -> str:
+    """Return value if it's a non-empty string, as catalog IDs and names must be.
+
+    Anything else raises TypeError, so inside reading_response() it becomes provider_error
+    where it's read, instead of failing later wherever the value is used.
+    """
+    if not isinstance(value, str) or not value:
+        raise TypeError("expected a non-empty string")
+    return value
 
 
 async def finish_even_if_cancelled(work: Coroutine[Any, Any, Result]) -> Result:
     """Await work to the end even if the caller is cancelled meanwhile, then pass that on.
 
     work runs as its own task, so a cancellation doesn't interrupt it, and the caller waits for
-    it either way, so it's never left running on its own. A cancellation that arrived meanwhile
-    is raised once work has finished, in place of its result or error.
+    it either way, so it's never left running on its own. A task.cancel() that arrived meanwhile
+    is raised once work has finished, in place of its result or error. A cancelled anyio scope,
+    which is how Starlette stops a request, reaches the caller at its next await after this.
     """
     task = asyncio.create_task(work)
     cancellation: asyncio.CancelledError | None = None
     while not task.done():
         try:
-            # Unlike awaiting the task itself, wait() doesn't cancel it when this call is.
-            await asyncio.wait([task])
+            # A cancelled anyio scope cancels a waiting task again on every event-loop turn, so
+            # without the shield this loop would spin until work finished. Unlike awaiting the
+            # task itself, wait() doesn't cancel it when this call is.
+            with anyio.CancelScope(shield=True):
+                await asyncio.wait([task])
         except asyncio.CancelledError as error:
             cancellation = error
     if cancellation is None:
@@ -293,7 +315,9 @@ class Providers:
             and cached["expires"] - APPLE_SERVER_TOKEN_MIN_REMAINING > time.time()
         ):
             return cached["token"]
-        if not self.settings.capabilities()["appleMusic"]:
+        # capabilities() already requires the key; checking it here too tells mypy it's set.
+        key = self.settings.apple_signing_key
+        if key is None or not self.settings.capabilities()["appleMusic"]:
             raise Problem(
                 "setup_required",
                 "Configure Apple Music developer credentials and server encryption key.",
@@ -302,19 +326,18 @@ class Providers:
         if browser:
             # MusicKit's token is limited to this app. Server calls send no Origin header,
             # so they use an unrestricted token that never reaches the browser.
-            signed = self.sign_apple_token(APPLE_BROWSER_TOKEN_LIFETIME, self.settings.origin)
+            signed = self.sign_apple_token(key, APPLE_BROWSER_TOKEN_LIFETIME, self.settings.origin)
             return signed["token"]
-        self.apple_server_token = self.sign_apple_token(APPLE_SERVER_TOKEN_LIFETIME)
+        self.apple_server_token = self.sign_apple_token(key, APPLE_SERVER_TOKEN_LIFETIME)
         return self.apple_server_token["token"]
 
-    def sign_apple_token(self, lifetime: int, origin: str | None = None) -> SignedToken:
+    def sign_apple_token(
+        self, key: ec.EllipticCurvePrivateKey, lifetime: int, origin: str | None = None
+    ) -> SignedToken:
         """Sign a developer token that lasts lifetime seconds, limited to origin if one is given.
 
-        It signs with the key the settings loaded at startup, so no request reads the key file.
+        key is the one the settings loaded at startup, so no request reads the key file.
         """
-        key = self.settings.apple_signing_key
-        if key is None:
-            raise Problem("setup_required", "Apple Music signing key could not be loaded.", 503)
         now = int(time.time())
         claims: dict[str, Any] = {
             "iss": self.settings.apple_team,
@@ -456,9 +479,9 @@ class Providers:
         """Convert a Spotify or Apple Music album into the app's album, with no tracks yet."""
         if service == "spotify":
             return {
-                "id": item["id"],
+                "id": catalog_text(item["id"]),
                 "service": service,
-                "title": item["name"],
+                "title": catalog_text(item["name"]),
                 "artist": ", ".join(artist["name"] for artist in item.get("artists", [])),
                 "artworkUrl": next((image["url"] for image in item.get("images", [])), None),
                 "url": item.get("external_urls", {}).get("spotify"),
@@ -467,9 +490,9 @@ class Providers:
         attributes = item["attributes"]
         art = attributes.get("artwork", {}).get("url")
         return {
-            "id": item["id"],
+            "id": catalog_text(item["id"]),
             "service": service,
-            "title": attributes["name"],
+            "title": catalog_text(attributes["name"]),
             "artist": attributes.get("artistName", ""),
             "artworkUrl": art.replace("{w}", "400").replace("{h}", "400") if art else None,
             "url": attributes.get("url"),
@@ -480,16 +503,16 @@ class Providers:
         """Convert a Spotify or Apple Music track into the app's track."""
         if service == "spotify":
             return {
-                "id": track["id"],
-                "title": track["name"],
+                "id": catalog_text(track["id"]),
+                "title": catalog_text(track["name"]),
                 "artist": ", ".join(artist["name"] for artist in track.get("artists", [])),
                 "durationMs": track.get("duration_ms"),
                 "url": track.get("external_urls", {}).get("spotify"),
             }
         attributes = track["attributes"]
         return {
-            "id": track["id"],
-            "title": attributes["name"],
+            "id": catalog_text(track["id"]),
+            "title": catalog_text(attributes["name"]),
             "artist": attributes.get("artistName", ""),
             "durationMs": attributes.get("durationInMillis"),
             "url": attributes.get("url"),
@@ -513,7 +536,7 @@ class Providers:
                 "/search",
                 params={"q": q, "type": "album", "limit": 10, "offset": offset},
             )
-            with reading_response():
+            with reading_response("spotify album search"):
                 items = result.get("albums", {}).get("items", [])
         else:
             result = await self.request(
@@ -522,9 +545,9 @@ class Providers:
                 "/v1/catalog/" + session["data"]["storefront"] + "/search",
                 params={"term": q, "types": "albums", "limit": 10, "offset": offset},
             )
-            with reading_response():
+            with reading_response("apple-music album search"):
                 items = result.get("results", {}).get("albums", {}).get("data", [])
-        with reading_response():
+        with reading_response(service + " album search"):
             return [self.album_shape(item, service) for item in items]
 
     async def search_tracks(
@@ -553,7 +576,7 @@ class Providers:
                 params={"q": q, "type": "track", "limit": limit},
                 timeout=timeout,
             )
-            with reading_response():
+            with reading_response("spotify song search"):
                 items = result.get("tracks", {}).get("items", [])
         else:
             result = await self.request(
@@ -563,9 +586,9 @@ class Providers:
                 params={"term": q, "types": "songs", "limit": limit},
                 timeout=timeout,
             )
-            with reading_response():
+            with reading_response("apple-music song search"):
                 items = result.get("results", {}).get("songs", {}).get("data", [])
-        with reading_response():
+        with reading_response(service + " song search"):
             playable = [item for item in items if self.playable_track(item, service)]
             return [self.track_shape(item, service) for item in playable]
 
@@ -601,7 +624,7 @@ class Providers:
             item = await self.request(
                 session, "GET", "/albums/" + album_id, params={"market": "from_token"}
             )
-            with reading_response():
+            with reading_response("spotify album"):
                 page = item["tracks"]
         else:
             result = await self.request(
@@ -611,10 +634,10 @@ class Providers:
             )
             if not result.get("data"):
                 raise Problem("catalog_miss", "Album unavailable in your storefront.", 404)
-            with reading_response():
+            with reading_response("apple-music album"):
                 item = result["data"][0]
                 page = item["relationships"]["tracks"]
-        with reading_response():
+        with reading_response(service + " album"):
             album = self.album_shape(item, service)
         # Spotify tracks it said are playable in the user's market, as preflight would. A page
         # without is_playable, such as one whose next URL dropped the market, verifies nothing.
@@ -622,7 +645,7 @@ class Providers:
         # request, so a playlist of a few hundred costs one or two requests anyway.
         verified: list[str] = []
         for _ in range(100):
-            with reading_response():
+            with reading_response(service + " album tracks"):
                 for track in page.get("items" if service == "spotify" else "data", []):
                     if self.playable_track(track, service):
                         album["tracks"].append(self.track_shape(track, service))

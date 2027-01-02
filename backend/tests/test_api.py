@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import io
 import json
 import subprocess
@@ -8,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import anyio
 import httpx
 import jwt
 import pytest
@@ -179,7 +181,7 @@ def test_spotify_login_returns_every_failure_to_the_app(setup, tmp_path):
 
 def test_page_loads_do_not_use_up_spotify_sign_in_attempts(tmp_path):
     settings, _ = apple_settings(tmp_path)
-    settings.spotify_id = "test"
+    settings = replace(settings, spotify_id="test")
     with TestClient(create_app(settings)) as client:
         client.get("/api/session")
         # Each page load fetches the Apple developer token, including every return from Spotify.
@@ -474,18 +476,7 @@ def test_create_failure_classification(setup, status, expected):
 @pytest.mark.parametrize("service", ["spotify", "apple-music"])
 def test_partial_publish_retains_checkpoint_without_replay(setup, service):
     app, client = setup
-    raw, _ = app.state.store.create(
-        {
-            "service": service,
-            "access_token": "access",
-            "refresh_token": "refresh",
-            "expires": time.time() + 3600,
-            "user_token": "apple",
-            "storefront": "us",
-        }
-    )
-    client.cookies.set(COOKIE, raw)
-    app.state.providers.developer_token = lambda: "developer"
+    connect_service(app, client, service)
     writes = []
     url = "https://example.test/playlist"
 
@@ -591,7 +582,55 @@ def test_cancelling_a_call_mid_refresh_still_saves_the_rotated_token_once(setup)
     assert stored["data"]["access_token"] == "new-access"
 
 
-def test_a_refresh_that_fails_after_its_caller_was_cancelled_raises_the_cancellation(setup):
+def test_a_cancel_scope_stopping_a_call_mid_refresh_waits_without_spinning(setup, monkeypatch):
+    app, client = setup
+    session = connect(app, client)
+    session["data"]["expires"] = 0
+    app.state.store.save(session)
+    providers = app.state.providers
+    interrupted = 0
+    wait = asyncio.wait
+
+    # Routes run inside anyio task groups, whose cancel scope cancels a waiting task again on
+    # every event-loop turn until it leaves the scope.
+    async def counting_wait(*args, **kwargs):
+        nonlocal interrupted
+        try:
+            return await wait(*args, **kwargs)
+        except asyncio.CancelledError:
+            interrupted += 1
+            raise
+
+    monkeypatch.setattr(asyncio, "wait", counting_wait)
+
+    async def cancel_mid_refresh():
+        refreshing = asyncio.Event()
+
+        async def upstream(request):
+            refreshing.set()
+            await asyncio.sleep(0.05)
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "new-access",
+                    "refresh_token": "new-refresh",
+                    "expires_in": 3600,
+                },
+            )
+
+        providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+        async with anyio.create_task_group() as group:
+            group.start_soon(providers.request, session, "GET", "/me")
+            await refreshing.wait()
+            group.cancel_scope.cancel()
+
+    asyncio.run(cancel_mid_refresh())
+    assert interrupted <= 1
+    stored = app.state.store.get(client.cookies.get(COOKIE))
+    assert stored["data"]["refresh_token"] == "new-refresh"
+
+
+def test_a_refresh_that_fails_after_its_caller_was_cancelled_raises_the_cancellation(setup, caplog):
     app, client = setup
     session = connect(app, client)
     session["data"]["expires"] = 0
@@ -614,6 +653,9 @@ def test_a_refresh_that_fails_after_its_caller_was_cancelled_raises_the_cancella
             await call
 
     asyncio.run(cancel_mid_refresh())
+    # The refresh's own error was seen, so asyncio doesn't report it once the task is collected.
+    gc.collect()
+    assert "exception was never retrieved" not in caplog.text
     stored = app.state.store.get(client.cookies.get(COOKIE))
     assert stored["data"]["refresh_token"] == "SECRET_REFRESH"
 
@@ -991,6 +1033,22 @@ def apple_catalog(album_tracks=(), failure=None, **reply):
         return httpx.Response(204)
 
     return upstream, lookups, writes
+
+
+def connect_service(app, client, service):
+    """Connect a session to service, with unexpired tokens for either service."""
+    raw, _ = app.state.store.create(
+        {
+            "service": service,
+            "access_token": "access",
+            "refresh_token": "refresh",
+            "expires": time.time() + 3600,
+            "user_token": "apple",
+            "storefront": "us",
+        }
+    )
+    client.cookies.set(COOKIE, raw)
+    app.state.providers.developer_token = lambda: "developer"
 
 
 def connect_apple(app, client):
@@ -1451,16 +1509,22 @@ import app.main
     assert result.returncode == 0, result.stderr
 
 
-def apple_settings(tmp_path):
-    key = ec.generate_private_key(ec.SECP256R1())
-    key_path = tmp_path / "AuthKey_TEST.p8"
-    key_path.write_bytes(
+def write_key(path, curve):
+    """Write a new private key on curve to path, in PEM as Apple's .p8 files are."""
+    key = ec.generate_private_key(curve)
+    path.write_bytes(
         key.private_bytes(
             serialization.Encoding.PEM,
             serialization.PrivateFormat.PKCS8,
             serialization.NoEncryption(),
         )
     )
+    return key
+
+
+def apple_settings(tmp_path):
+    key_path = tmp_path / "AuthKey_TEST.p8"
+    write_key(key_path, ec.SECP256R1())
     settings = Settings(
         store_path=str(tmp_path / "store.sqlite3"),
         encryption_key=Fernet.generate_key().decode(),
@@ -1484,13 +1548,7 @@ def test_apple_music_is_offered_only_with_a_usable_signing_key(tmp_path):
     certificate.write_text("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
     # ES256 can't sign with a key on another curve.
     other_curve = tmp_path / "AuthKey_P384.p8"
-    other_curve.write_bytes(
-        ec.generate_private_key(ec.SECP384R1()).private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        )
-    )
+    write_key(other_curve, ec.SECP384R1())
     # A typo in the file name, the folder instead of the file, an empty download, the wrong file.
     for wrong_path in [tmp_path / "AuthKey_TYPO.p8", tmp_path, empty, certificate, other_curve]:
         settings = replace(settings, apple_private_path=str(wrong_path))
@@ -2748,18 +2806,7 @@ def test_recognition_asks_to_reconnect_when_authorization_expires_mid_lookup(rec
 @pytest.mark.parametrize("service", ["spotify", "apple-music"])
 def test_album_offers_only_tracks_playable_in_the_users_market(setup, service):
     app, client = setup
-    raw, _ = app.state.store.create(
-        {
-            "service": service,
-            "access_token": "access",
-            "refresh_token": "refresh",
-            "expires": time.time() + 3600,
-            "user_token": "apple",
-            "storefront": "us",
-        }
-    )
-    client.cookies.set(COOKIE, raw)
-    app.state.providers.developer_token = lambda: "developer"
+    connect_service(app, client, service)
     markets = []
 
     def upstream(request):
@@ -2799,18 +2846,7 @@ def test_album_offers_only_tracks_playable_in_the_users_market(setup, service):
 
 def connect_catalog(app, client, service, body):
     """Connect a session to service, whose catalog answers every request with body."""
-    raw, _ = app.state.store.create(
-        {
-            "service": service,
-            "access_token": "access",
-            "refresh_token": "refresh",
-            "expires": time.time() + 3600,
-            "user_token": "apple",
-            "storefront": "us",
-        }
-    )
-    client.cookies.set(COOKIE, raw)
-    app.state.providers.developer_token = lambda: "developer"
+    connect_service(app, client, service)
     app.state.providers.http = httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body))
     )
@@ -2829,6 +2865,29 @@ def connect_catalog(app, client, service, body):
         ("apple-music", "/api/albums/search?q=nevermind", {"results": {"albums": {"data": [{}]}}}),
         ("spotify", "/api/tracks/search?q=teen+spirit", {"tracks": {"items": [{"name": "x"}]}}),
         ("apple-music", "/api/tracks/search?q=teen+spirit", {"results": {"songs": "none"}}),
+        ("spotify", "/api/albums/album1", {"id": 5, "name": "N", "tracks": {"items": []}}),
+        (
+            "spotify",
+            "/api/albums/search?q=nevermind",
+            {"albums": {"items": [{"id": 123, "name": "N"}]}},
+        ),
+        (
+            "apple-music",
+            "/api/tracks/search?q=teen+spirit",
+            {
+                "results": {
+                    "songs": {
+                        "data": [
+                            {
+                                "id": "song1",
+                                "type": "songs",
+                                "attributes": {"name": None, "playParams": {"id": "song1"}},
+                            }
+                        ]
+                    }
+                }
+            },
+        ),
     ],
     ids=[
         "album-without-tracks",
@@ -2841,6 +2900,9 @@ def connect_catalog(app, client, service, body):
         "apple-album-search-result-without-attributes",
         "song-search-result-without-id",
         "apple-song-search-songs-not-an-object",
+        "album-id-not-text",
+        "album-search-id-not-text",
+        "apple-song-search-name-not-text",
     ],
 )
 def test_a_catalog_response_missing_what_it_should_hold_is_a_provider_error(
@@ -2853,12 +2915,19 @@ def test_a_catalog_response_missing_what_it_should_hold_is_a_provider_error(
     assert response.json()["code"] == "provider_error"
 
 
-def test_a_storefront_reply_without_an_id_is_a_provider_error(tmp_path):
+@pytest.mark.parametrize(
+    "storefront",
+    [{}, {"id": 143441}, {"id": None}, {"id": ""}],
+    ids=["missing", "number", "null", "empty"],
+)
+def test_a_storefront_reply_without_a_text_id_is_a_provider_error(tmp_path, storefront):
     settings, _ = apple_settings(tmp_path)
     with TestClient(create_app(settings)) as client:
         client.get("/api/session")
         client.app.state.providers.http = httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"data": [{}]}))
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json={"data": [storefront]})
+            )
         )
         response = client.post(
             "/api/auth/apple/session",
@@ -2875,6 +2944,25 @@ def test_catalog_search_failure_keeps_the_identification_for_review(recognition)
     model.reply = IDENTIFIED
     client.app.state.providers.http = httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(429, json={}))
+    )
+    response = recognize(client)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["candidates"] == []
+    assert body["selected"] is None
+    assert body["evidence"] == "Nirvana — Nevermind"
+    assert len(model.calls) == 1
+
+
+def test_a_search_result_whose_album_id_isnt_text_keeps_the_identification(recognition):
+    client, model = recognition
+    model.reply = IDENTIFIED
+    client.app.state.providers.http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, json={"albums": {"items": [{"id": 123, "name": "Nevermind"}]}}
+            )
+        )
     )
     response = recognize(client)
     assert response.status_code == 200

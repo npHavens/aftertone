@@ -30,6 +30,7 @@ from .providers import (
     ProviderAlbum,
     Providers,
     ProviderTrack,
+    catalog_text,
     reading_response,
 )
 
@@ -543,8 +544,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise Problem(
                 "provider_authorization", "Apple Music could not determine your storefront.", 401
             )
-        with reading_response():
-            storefront = result["data"][0]["id"]
+        with reading_response("apple-music storefront"):
+            storefront = catalog_text(result["data"][0]["id"])
         raw, new = store.create(
             {
                 "service": "apple-music",
@@ -728,8 +729,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         Gemini's order. At most SONG_LOOKUPS lookups run at once. None starts once size tracks
         are found or the user has left. A rate limit pauses every lookup and sends the refused
         ones again (see pause_for()); one that stops the lookups leaves the rest listed as not
-        checked without being sent. Running lookups are never cancelled, because one may be
-        saving a refreshed Spotify token. outcome() raises what must fail the whole description.
+        checked without being sent. Running lookups aren't cancelled; each ends within its
+        timeout. outcome() raises what must fail the whole description.
         """
 
         async def look_up(song: SongProposal) -> ProviderTrack | None:

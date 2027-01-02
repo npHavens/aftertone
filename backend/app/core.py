@@ -126,9 +126,13 @@ def load_apple_key(path: str) -> ec.EllipticCurvePrivateKey | None:
     return None
 
 
-@dataclass
+@dataclass(frozen=True)
 class Settings:
-    """Local configuration; env() reads it from the environment and backend/.env."""
+    """Local configuration; env() reads it from the environment and backend/.env.
+
+    Frozen, so apple_signing_key always matches apple_private_path. Use dataclasses.replace()
+    for a variant, which loads the key again.
+    """
 
     origin: str = "http://127.0.0.1:3000"
     redirect: str = "http://127.0.0.1:3000/api/auth/spotify/callback"
@@ -150,7 +154,8 @@ class Settings:
 
     def __post_init__(self) -> None:
         """Load the Apple Music signing key, so no request reads the key file."""
-        self.apple_signing_key = load_apple_key(self.apple_private_path)
+        # The one field set after construction; a frozen dataclass allows it only this way.
+        object.__setattr__(self, "apple_signing_key", load_apple_key(self.apple_private_path))
 
     @classmethod
     def env(cls) -> Self:
