@@ -967,6 +967,28 @@ def publish_tracks(client, track_ids, key="verified-key"):
     ).json()
 
 
+@pytest.mark.parametrize("track_id", [".", "..", ".hidden", "-flag", "x" * 101, "a b"])
+def test_a_publish_with_a_track_id_that_isnt_one_is_refused_before_any_request(setup, track_id):
+    app, client = setup
+    connect(app, client)
+    requests = []
+
+    def upstream(request):
+        requests.append(request)
+        return httpx.Response(500)
+
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    # Spotify checks each unverified track at /tracks/{id}, so ".." would check /v1/ instead.
+    response = client.post(
+        "/api/playlists",
+        json={"name": "Big mix", "trackIds": ["track1", track_id]},
+        headers={**csrf(client), "Idempotency-Key": "refused-key"},
+    )
+    assert response.status_code == 400
+    assert response.json()["code"] == "invalid_request"
+    assert requests == []
+
+
 def test_tracks_from_this_sessions_album_lookups_skip_the_publish_check(setup):
     app, client = setup
     connect(app, client)
