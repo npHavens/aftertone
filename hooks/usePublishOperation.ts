@@ -4,7 +4,9 @@ import { api, ApiError, errorMessage } from '@/lib/api';
 import {
   acknowledgeableUncertainty,
   definitiveRejection,
+  finishedPublish,
   irretrievablePublish,
+  publishHoldsSession,
   publishStorageKey,
   readPendingPublish,
   readPlaylistOperation,
@@ -184,9 +186,7 @@ export function usePublishOperation(session: Session | null) {
       !ready ||
       current.current?.scope !== scope ||
       request.current ||
-      (status !== 'completed' &&
-        status !== 'failed' &&
-        !(status === 'needs_attention' && acknowledged))
+      !(finishedPublish(status) || (status === 'needs_attention' && acknowledged))
     )
       return false;
     save(null);
@@ -201,6 +201,8 @@ export function usePublishOperation(session: Session | null) {
     busy,
     message: [message, storageWarning].filter(Boolean).join(' '),
     locked: !ready || !!pending,
+    // Signing out now would lose the only way to check the publish.
+    holdsSession: !ready || busy || publishHoldsSession(pending),
     publish,
     check,
     clear,

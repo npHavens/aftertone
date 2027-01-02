@@ -41,6 +41,21 @@ export function irretrievablePublish(status: number): boolean {
   return status === 401 || status === 404 || status === 410;
 }
 
+// A completed or failed publish is over: there's nothing left to check.
+export function finishedPublish(status: PlaylistOperation['status'] | undefined): boolean {
+  return status === 'completed' || status === 'failed';
+}
+
+// An unsent or processing publish can be checked only with the session that sent it, so it keeps
+// that session. A result that needs attention is the user's to settle: they acknowledge it after
+// looking in their music service, as Start a new mix already asks, so it doesn't keep the session
+// even when it could still be checked.
+export function publishHoldsSession(pending: PendingPublish | null): boolean {
+  if (!pending) return false;
+
+  return !pending.operation || pending.operation.status === 'processing';
+}
+
 // Turns an unreportable publish into one the user can acknowledge after checking their
 // library. Nothing is replayed.
 export function acknowledgeableUncertainty(pending: PendingPublish): PendingPublish {
