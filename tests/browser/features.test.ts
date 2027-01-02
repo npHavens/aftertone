@@ -335,6 +335,129 @@ test('a definitive validation rejection keeps the draft editable', async () => {
   }
 });
 
+test('an album that loads after its search was closed is not chosen', async () => {
+  const held: Route[] = [];
+  const otherAlbum = { ...album(), id: 'album2', title: 'Other album' };
+
+  const { page, context } = await fixturePage(async (route, path) => {
+    if (path === '/api/albums/search') {
+      await route.fulfill({ json: { albums: [otherAlbum] } });
+
+      return true;
+    }
+
+    if (path !== '/api/albums/album2') return false;
+    held.push(route);
+
+    return true;
+  });
+
+  try {
+    await confirmPhoto(page);
+    await page.getByRole('button', { name: 'Find another match' }).click();
+    await page.getByLabel('Artist or album title').fill('Other');
+    await page.getByRole('button', { name: 'Choose Other album by Test artist' }).click();
+    await until(() => held.length === 1);
+    await page.getByText('Loading tracks for Other album…').waitFor();
+    await page.getByLabel('Artist or album title').press('Escape');
+    await page.getByRole('button', { name: 'Close search' }).waitFor({ state: 'hidden' });
+    await release(held, otherAlbum);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+    assert.equal(await page.getByRole('heading', { name: 'Other album' }).count(), 0);
+    await page.getByRole('heading', { name: 'Test album' }).waitFor();
+  } finally {
+    await context.close();
+  }
+});
+
+test('clearing the album search mid-request cancels it and leaves the panel ready', async () => {
+  const held: Route[] = [];
+  let searches = 0;
+  const otherAlbum = { ...album(), id: 'album2', title: 'Other album' };
+
+  const { page, context } = await fixturePage(async (route, path) => {
+    // Only the first search is held; later ones get the usual reply.
+    if (path !== '/api/albums/search' || searches++) return false;
+    held.push(route);
+
+    return true;
+  });
+
+  try {
+    await confirmPhoto(page);
+    await page.getByRole('button', { name: 'Find another match' }).click();
+    const input = page.getByLabel('Artist or album title');
+    const status = page.locator('.match-search [role=status]');
+    await input.fill('Other');
+    await until(() => held.length === 1);
+    await page.getByRole('button', { name: 'Searching…' }).waitFor();
+    await input.fill('');
+    await page.getByRole('button', { name: 'Search', exact: true }).waitFor();
+    assert.equal(await status.textContent(), '');
+    await release(held, { albums: [otherAlbum] });
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+
+    assert.equal(
+      await page.getByRole('button', { name: 'Choose Other album by Test artist' }).count(),
+      0,
+    );
+
+    await input.fill('Test artist');
+    const choose = page.getByRole('button', { name: 'Choose Test album by Test artist' });
+    await choose.waitFor();
+    assert.equal(await choose.isEnabled(), true);
+  } finally {
+    await context.close();
+  }
+});
+
+test('a track load cut short by typing leaves the next choice showing as loading', async () => {
+  const heldOther: Route[] = [];
+  const heldThird: Route[] = [];
+  const otherAlbum = { ...album(), id: 'album2', title: 'Other album' };
+  const thirdAlbum = { ...album(), id: 'album3', title: 'Third album' };
+
+  const { page, context } = await fixturePage(async (route, path) => {
+    if (path === '/api/albums/search') {
+      await route.fulfill({ json: { albums: [otherAlbum, thirdAlbum] } });
+
+      return true;
+    }
+
+    if (path === '/api/albums/album2') {
+      heldOther.push(route);
+    } else if (path === '/api/albums/album3') {
+      heldThird.push(route);
+    } else {
+      return false;
+    }
+
+    return true;
+  });
+
+  try {
+    await confirmPhoto(page);
+    await page.getByRole('button', { name: 'Find another match' }).click();
+    const input = page.getByLabel('Artist or album title');
+    await input.fill('Other');
+    await page.getByRole('button', { name: 'Choose Other album by Test artist' }).click();
+    await until(() => heldOther.length === 1);
+    await input.fill('Third');
+    const chooseThird = page.getByRole('button', { name: 'Choose Third album by Test artist' });
+    await chooseThird.click();
+    await until(() => heldThird.length === 1);
+    await release(heldOther, otherAlbum);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+    assert.equal(await chooseThird.textContent(), 'Loading…');
+    await page.getByRole('button', { name: 'Loading tracks…' }).waitFor();
+    await release(heldThird, thirdAlbum);
+    await page.getByRole('heading', { name: 'Third album' }).waitFor();
+    assert.equal(await page.getByRole('heading', { name: 'Other album' }).count(), 0);
+  } finally {
+    await context.close();
+  }
+});
+
 test('track exclusions affect publishing and choosing another match resets them', async () => {
   const { page, context } = await fixturePage(async () => false);
 
@@ -1549,6 +1672,29 @@ test('a missed suggestion can be found by search and joins the end of the playli
     await page.getByRole('heading', { name: 'Back in rotation.' }).waitFor();
     assert.deepEqual(searches, ['Lost artist Missing song']);
     assert.deepEqual(publishes, [['song1', 'song2', 'found1']]);
+  } finally {
+    await context.close();
+  }
+});
+
+test('song search closes on Escape and returns focus to its Search button', async () => {
+  const { page, context } = await fixturePage(async () => false);
+
+  try {
+    await describe(page);
+    await showMissed(page);
+    await page.getByRole('button', { name: 'Search for Missing song' }).click();
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    await page.getByRole('button', { name: 'Choose Found song by Lost artist' }).waitFor();
+    await page.getByLabel('Artist and song title').press('Escape');
+    await page.getByRole('button', { name: 'Close search' }).waitFor({ state: 'hidden' });
+
+    assert.equal(
+      await page
+        .getByRole('button', { name: 'Search for Missing song' })
+        .evaluate((el) => el === document.activeElement),
+      true,
+    );
   } finally {
     await context.close();
   }
