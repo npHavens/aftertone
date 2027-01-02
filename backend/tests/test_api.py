@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1474,12 +1475,25 @@ def claims(token):
     return jwt.decode(token, options={"verify_signature": False})
 
 
-def test_apple_music_is_offered_only_when_the_key_file_exists(tmp_path):
+def test_apple_music_is_offered_only_with_a_usable_signing_key(tmp_path):
     settings, key_path = apple_settings(tmp_path)
     assert settings.capabilities()["appleMusic"] is True
-    # A typo in the file name, and the folder instead of the file.
-    for wrong_path in [tmp_path / "AuthKey_TYPO.p8", tmp_path]:
-        settings.apple_private_path = str(wrong_path)
+    empty = tmp_path / "empty.p8"
+    empty.write_bytes(b"")
+    certificate = tmp_path / "aps.cer"
+    certificate.write_text("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+    # ES256 can't sign with a key on another curve.
+    other_curve = tmp_path / "AuthKey_P384.p8"
+    other_curve.write_bytes(
+        ec.generate_private_key(ec.SECP384R1()).private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    # A typo in the file name, the folder instead of the file, an empty download, the wrong file.
+    for wrong_path in [tmp_path / "AuthKey_TYPO.p8", tmp_path, empty, certificate, other_curve]:
+        settings = replace(settings, apple_private_path=str(wrong_path))
         assert settings.capabilities()["appleMusic"] is False
         with TestClient(create_app(settings)) as client:
             assert client.get("/api/session").json()["capabilities"]["appleMusic"] is False
@@ -1488,17 +1502,18 @@ def test_apple_music_is_offered_only_when_the_key_file_exists(tmp_path):
             assert response.json()["message"].startswith("Configure Apple Music")
 
 
-def test_a_key_file_that_cant_be_checked_leaves_apple_music_off(tmp_path, monkeypatch):
+def test_a_key_file_the_backend_cant_read_leaves_apple_music_off(tmp_path, monkeypatch):
     settings, key_path = apple_settings(tmp_path)
-    is_file = Path.is_file
+    read_bytes = Path.read_bytes
 
     def denied(path):
-        # As Path.is_file does for a key in a folder the backend may not search.
+        # As for a key in a folder the backend may not search, or owned by another user.
         if path == key_path:
             raise PermissionError(13, "Permission denied")
-        return is_file(path)
+        return read_bytes(path)
 
-    monkeypatch.setattr(Path, "is_file", denied)
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    settings = replace(settings)
     assert settings.capabilities()["appleMusic"] is False
     with TestClient(create_app(settings)) as client:
         response = client.get("/api/session")
@@ -1510,8 +1525,7 @@ def test_a_missing_key_file_is_logged_at_startup_without_its_path(tmp_path, capl
     settings, key_path = apple_settings(tmp_path)
     create_app(settings)
     assert "Apple Music is off" not in caplog.text
-    settings.apple_private_path = str(tmp_path / "AuthKey_TYPO.p8")
-    create_app(settings)
+    create_app(replace(settings, apple_private_path=str(tmp_path / "AuthKey_TYPO.p8")))
     assert "Apple Music is off" in caplog.text
     assert str(tmp_path) not in caplog.text
 
@@ -1519,7 +1533,7 @@ def test_a_missing_key_file_is_logged_at_startup_without_its_path(tmp_path, capl
 def test_a_key_path_starting_with_a_tilde_is_in_the_home_folder(tmp_path, monkeypatch):
     settings, key_path = apple_settings(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
-    settings.apple_private_path = "~/" + key_path.name
+    settings = replace(settings, apple_private_path="~/" + key_path.name)
     assert settings.capabilities()["appleMusic"] is True
     with TestClient(create_app(settings)) as client:
         client.get("/api/session")
@@ -1539,11 +1553,10 @@ def test_apple_tokens_limit_the_browser_origin_and_reuse_the_server_token(tmp_pa
         # MusicKit keeps its token for the life of the page; server calls renew hourly.
         assert claims(browser)["exp"] - claims(browser)["iat"] == 30 * 86400
         assert claims(server)["exp"] - claims(server)["iat"] == 3600
-        # Without the key file nothing new can be signed, but the server token already signed
-        # is still served, so a publish in progress isn't stopped.
+        # The key is read once, at startup, so removing its file changes nothing until a restart.
         key_path.unlink()
         assert providers.developer_token() == server
-        assert client.get("/api/auth/apple/developer-token").status_code == 503
+        assert client.get("/api/auth/apple/developer-token").status_code == 200
 
 
 @pytest.fixture

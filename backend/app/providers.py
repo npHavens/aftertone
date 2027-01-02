@@ -284,8 +284,7 @@ class Providers:
         The browser token is limited to the app's origin, lasts APPLE_BROWSER_TOKEN_LIFETIME
         and is signed for every request, so each page that configures MusicKit gets all of it.
         The server token has no origin limit, lasts APPLE_SERVER_TOKEN_LIFETIME, never reaches
-        the browser and is reused until APPLE_SERVER_TOKEN_MIN_REMAINING seconds are left,
-        without checking the key file again.
+        the browser and is reused until APPLE_SERVER_TOKEN_MIN_REMAINING seconds are left.
         """
         cached = self.apple_server_token
         if (
@@ -293,7 +292,6 @@ class Providers:
             and cached
             and cached["expires"] - APPLE_SERVER_TOKEN_MIN_REMAINING > time.time()
         ):
-            # A token already signed stays valid, so a key file moved mid-publish can't stop it.
             return cached["token"]
         if not self.settings.capabilities()["appleMusic"]:
             raise Problem(
@@ -310,7 +308,13 @@ class Providers:
         return self.apple_server_token["token"]
 
     def sign_apple_token(self, lifetime: int, origin: str | None = None) -> SignedToken:
-        """Sign a developer token that lasts lifetime seconds, limited to origin if one is given."""
+        """Sign a developer token that lasts lifetime seconds, limited to origin if one is given.
+
+        It signs with the key the settings loaded at startup, so no request reads the key file.
+        """
+        key = self.settings.apple_signing_key
+        if key is None:
+            raise Problem("setup_required", "Apple Music signing key could not be loaded.", 503)
         now = int(time.time())
         claims: dict[str, Any] = {
             "iss": self.settings.apple_team,
@@ -319,17 +323,7 @@ class Providers:
         }
         if origin:
             claims["origin"] = [origin]
-        try:
-            token = jwt.encode(
-                claims,
-                self.settings.apple_key_path.read_text(),
-                algorithm="ES256",
-                headers={"kid": self.settings.apple_key},
-            )
-        except Exception as error:
-            raise Problem(
-                "setup_required", "Apple Music signing key could not be loaded.", 503
-            ) from error
+        token = jwt.encode(claims, key, algorithm="ES256", headers={"kid": self.settings.apple_key})
         return {"token": token, "expires": now + lifetime}
 
     async def send(self, method: str, url: str, **kwargs: Any) -> ProviderJSON:
