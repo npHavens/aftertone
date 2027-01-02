@@ -2,7 +2,7 @@
 // notice instead of replacing the page with a JSON error.
 const signInRoute = /^auth\/spotify\/(login|callback)$/;
 
-// Intentionally restricted to local development. This is not an open proxy.
+// Only these routes, and only to the configured backend. This is not an open proxy.
 const routes: Record<string, RegExp[]> = {
   GET: [
     /^session$/,
@@ -27,6 +27,42 @@ function error(code: string, message: string, status: number, retryable = false)
       headers: { 'Cache-Control': 'no-store' },
     },
   );
+}
+
+function isLoopback(origin: URL) {
+  return (
+    origin.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname)
+  );
+}
+
+// Cloud Run sets K_SERVICE. Only there can the gateway get the identity token a private backend
+// needs, so a run.app origin is a configuration error anywhere else.
+function isCloudRunBackend(origin: URL) {
+  return (
+    Boolean(process.env.K_SERVICE) &&
+    origin.protocol === 'https:' &&
+    origin.port === '' &&
+    origin.hostname.endsWith('.run.app')
+  );
+}
+
+// The metadata server signs the token as the gateway's service account and caches it. Never log it.
+async function identityToken(audience: string, upstreamFetch: typeof fetch) {
+  const url = new URL(
+    'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity',
+  );
+
+  url.searchParams.set('audience', audience);
+
+  const response = await upstreamFetch(url, {
+    headers: { 'Metadata-Flavor': 'Google' },
+    cache: 'no-store',
+    signal: AbortSignal.timeout(5_000),
+  });
+
+  if (!response.ok) throw new Error('The metadata server did not issue an identity token.');
+
+  return response.text();
 }
 
 export async function proxyLocalApi(
@@ -68,8 +104,7 @@ async function forward(
   try {
     origin = new URL(backendOrigin);
     if (
-      !['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname) ||
-      origin.protocol !== 'http:' ||
+      !(isLoopback(origin) || isCloudRunBackend(origin)) ||
       origin.username ||
       origin.password ||
       origin.pathname !== '/' ||
@@ -78,7 +113,11 @@ async function forward(
     )
       throw new Error();
   } catch {
-    return error('LOCAL_CONFIG_INVALID', 'Configure a loopback HTTP backend origin.', 503);
+    return error(
+      'LOCAL_CONFIG_INVALID',
+      'Configure a loopback HTTP backend origin, or on Cloud Run an HTTPS run.app origin.',
+      503,
+    );
   }
 
   const target = new URL(`/api/${route}`, origin);
@@ -132,6 +171,9 @@ async function forward(
   }
 
   try {
+    if (isCloudRunBackend(origin))
+      headers.set('Authorization', `Bearer ${await identityToken(origin.origin, upstreamFetch)}`);
+
     const result = await upstreamFetch(target, {
       method: request.method,
       headers,
@@ -155,7 +197,9 @@ async function forward(
   } catch {
     return error(
       'BACKEND_UNAVAILABLE',
-      'The local backend is not responding. Start it on port 8000 and try again.',
+      isLoopback(origin)
+        ? 'The local backend is not responding. Start it on port 8000 and try again.'
+        : 'Aftertone is not responding. Try again in a moment.',
       503,
       true,
     );

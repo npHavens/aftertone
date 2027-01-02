@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { proxyLocalApi } from '../lib/server/local-api-proxy.ts';
 
 test('rejects unlisted paths and non-local upstreams without fetching', async () => {
@@ -137,4 +137,117 @@ test('sends Spotify sign-in failures back to the app instead of showing JSON', a
     assert.equal(result.headers.get('location'), `/?connection=${outcome}`);
     assert.equal(result.headers.get('cache-control'), 'no-store');
   }
+});
+
+const cloudRunBackend = 'https://aftertone-backend-abc123-uc.a.run.app';
+
+function onCloudRun(t: TestContext) {
+  const previous = process.env.K_SERVICE;
+  process.env.K_SERVICE = 'aftertone-gateway';
+
+  t.after(() => {
+    if (previous === undefined) delete process.env.K_SERVICE;
+    else process.env.K_SERVICE = previous;
+  });
+}
+
+test('calls a Cloud Run backend with an identity token made for it', async (t) => {
+  onCloudRun(t);
+  const requested: string[] = [];
+
+  const upstream = (async (url, init) => {
+    requested.push(String(url));
+    const headers = new Headers(init?.headers);
+
+    if (String(url).startsWith('http://metadata.google.internal/')) {
+      assert.equal(headers.get('metadata-flavor'), 'Google');
+      assert.equal(headers.get('cookie'), null);
+
+      return new Response('identity-token');
+    }
+
+    assert.equal(headers.get('authorization'), 'Bearer identity-token');
+    assert.equal(headers.get('cookie'), 'session=opaque');
+
+    return Response.json({ authenticated: false });
+  }) as typeof fetch;
+
+  const request = new Request('https://aftertone.example/api/session', {
+    headers: { cookie: 'session=opaque', authorization: 'Bearer from-the-browser' },
+  });
+
+  const result = await proxyLocalApi(request, ['session'], cloudRunBackend, upstream);
+  assert.equal(result.status, 200);
+
+  assert.deepEqual(requested, [
+    `http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity?audience=${encodeURIComponent(cloudRunBackend)}`,
+    `${cloudRunBackend}/api/session`,
+  ]);
+});
+
+test('reports the backend unavailable without calling it when no identity token is issued', async (t) => {
+  onCloudRun(t);
+  const requested: string[] = [];
+
+  const upstream = (async (url) => {
+    requested.push(String(url));
+
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  const result = await proxyLocalApi(
+    new Request('https://aftertone.example/api/session'),
+    ['session'],
+    cloudRunBackend,
+    upstream,
+  );
+
+  assert.equal(result.status, 503);
+  assert.equal((await result.json()).code, 'BACKEND_UNAVAILABLE');
+  assert.equal(requested.length, 1);
+});
+
+test('accepts only HTTPS run.app backends on Cloud Run, and none elsewhere', async (t) => {
+  const neverFetch = (() => {
+    throw new Error('must not fetch');
+  }) as typeof fetch;
+
+  const statusFor = async (origin: string) => {
+    const request = new Request('https://aftertone.example/api/session');
+    const result = await proxyLocalApi(request, ['session'], origin, neverFetch);
+
+    return (await result.json()).code;
+  };
+
+  assert.equal(await statusFor(cloudRunBackend), 'LOCAL_CONFIG_INVALID');
+  onCloudRun(t);
+
+  for (const origin of [
+    'http://aftertone-backend-abc123-uc.a.run.app',
+    'https://example.com',
+    'https://run.app.example.com',
+    'https://evilrun.app',
+    'https://user:pass@aftertone-backend-abc123-uc.a.run.app',
+    `${cloudRunBackend}/path`,
+    `${cloudRunBackend}:8443`,
+  ])
+    assert.equal(await statusFor(origin), 'LOCAL_CONFIG_INVALID', origin);
+});
+
+test('sends no identity token to a loopback backend, even on Cloud Run', async (t) => {
+  onCloudRun(t);
+
+  const upstream = (async (url, init) => {
+    assert.equal(String(url), 'http://127.0.0.1:8000/api/session');
+    assert.equal(new Headers(init?.headers).get('authorization'), null);
+
+    return Response.json({});
+  }) as typeof fetch;
+
+  const request = new Request('http://127.0.0.1:3000/api/session');
+
+  assert.equal(
+    (await proxyLocalApi(request, ['session'], 'http://127.0.0.1:8000', upstream)).status,
+    200,
+  );
 });
