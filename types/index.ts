@@ -61,7 +61,7 @@ export interface Session {
   sessionScope?: string;
   service: StreamingService | null;
   csrfToken: string;
-  capabilities: { spotify: boolean; appleMusic: boolean; recognition: boolean };
+  capabilities: { spotify: boolean; appleMusic: boolean; gemini: boolean; recognition: boolean };
   setupRequired: string[];
 }
 
@@ -104,9 +104,12 @@ export interface SongMeaning {
   findings: { kind: 'artist' | 'annotation' | 'other'; text: string; sources: number[] }[];
   sources: { id: number; title: string; domain: string | null; url: string }[];
   unsourced: number;
+  overflow: number;
+  // Google's HTML, shown only in a sandboxed frame and never parsed or trusted.
+  searchSuggestions: string | null;
   listen:
     | { status: 'found'; track: ProviderTrack }
-    | { status: 'not_found' | 'unchecked'; track: null }
+    | { status: 'not_found' | 'unchecked' | 'no_artist'; track: null }
     | null;
 }
 

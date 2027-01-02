@@ -99,7 +99,7 @@ function sessionJson(service: string | null) {
     service,
     sessionScope: 'test-session',
     csrfToken: 'test-csrf',
-    capabilities: { spotify: true, appleMusic: true, recognition: true },
+    capabilities: { spotify: true, appleMusic: true, gemini: true, recognition: true },
     setupRequired: [],
   };
 }
@@ -1915,9 +1915,16 @@ function linerNotes(listen: unknown = { status: 'found', track: spotifySong('moo
       { id: 3, title: 'Harvest Moon review', domain: 'pitchfork.com', url: redirect + '3' },
     ],
     unsourced: 1,
+    overflow: 0,
+    searchSuggestions: null,
     listen,
   };
 }
+
+// Stands in for Google's Search Suggestions HTML, with a script the sandbox must not run.
+const suggestionsHtml =
+  '<a class="chip" href="https://www.google.com/search?q=harvest+moon">harvest moon</a>' +
+  '<script>document.body.append("script ran")</script>';
 
 function spotifySong(id: string) {
   return { ...song(id, 'Harvest Moon', 'Neil Young'), url: `https://open.spotify.com/track/${id}` };
@@ -1929,12 +1936,16 @@ const notFoundNotes = {
   findings: [],
   sources: [],
   unsourced: 0,
+  overflow: 0,
+  searchSuggestions: null,
   listen: null,
 };
 
 async function linerNotesPage(
   answer: (route: Route) => Promise<void>,
   service: string | null = 'spotify',
+  answerSession: (route: Route) => Promise<void> = (route) =>
+    route.fulfill({ json: sessionJson(service) }),
 ) {
   const context = await newTestContext();
   const page = await context.newPage();
@@ -1945,7 +1956,7 @@ async function linerNotesPage(
     const path = new URL(route.request().url()).pathname;
 
     if (path === '/api/session') {
-      await route.fulfill({ json: sessionJson(service) });
+      await answerSession(route);
     } else if (path === '/api/song-meaning') {
       await answer(route);
     } else {
@@ -2107,10 +2118,101 @@ test('liner notes ask a signed-out user to connect first', async () => {
   }
 });
 
+test('liner notes show a failed connection check with a retry, not the connect step', async () => {
+  let checks = 0;
+
+  const { page, context } = await linerNotesPage(
+    (route) => route.fulfill({ json: linerNotes() }),
+    'spotify',
+    async (route) => {
+      checks += 1;
+
+      if (checks === 1) {
+        await route.fulfill({
+          status: 503,
+          json: { code: 'backend_unavailable', message: 'The local backend is not running.' },
+        });
+
+        return;
+      }
+
+      await route.fulfill({ json: sessionJson('spotify') });
+    },
+  );
+
+  try {
+    const alert = page.getByRole('alert');
+    await alert.getByText('The local backend is not running.').waitFor();
+    assert.equal(await page.getByText('Connect Spotify or Apple Music first.').count(), 0);
+    await alert.getByRole('button', { name: 'Retry connection check' }).click();
+    await page.getByLabel('Song title').waitFor();
+    assert.equal(await page.getByText('The local backend is not running.').count(), 0);
+    assert.equal(checks, 2);
+  } finally {
+    await context.close();
+  }
+});
+
+test('liner notes show Google Search Suggestions in a frame that cannot run scripts', async () => {
+  const { page, context } = await linerNotesPage((route) =>
+    route.fulfill({ json: { ...linerNotes(), searchSuggestions: suggestionsHtml } }),
+  );
+
+  try {
+    await findLinerNotes(page);
+    const frame = page.getByTitle('Google Search Suggestions');
+    await frame.waitFor();
+
+    assert.equal(
+      await frame.getAttribute('sandbox'),
+      'allow-popups allow-popups-to-escape-sandbox',
+    );
+
+    assert.equal(await frame.getAttribute('srcdoc'), '<base target="_blank">' + suggestionsHtml);
+
+    const suggestions = page.frameLocator('iframe[title="Google Search Suggestions"]');
+    await suggestions.getByRole('link', { name: 'harvest moon' }).waitFor();
+    assert.equal(await suggestions.getByText('script ran').count(), 0);
+  } finally {
+    await context.close();
+  }
+});
+
+test('liner notes without a sourced finding say so once and count what was left out', async () => {
+  const { page, context } = await linerNotesPage((route) =>
+    route.fulfill({
+      json: { ...linerNotes(), summary: null, findings: [], sources: [], unsourced: 2 },
+    }),
+  );
+
+  try {
+    await findLinerNotes(page);
+    await page.getByRole('article', { name: /Harvest Moon/ }).waitFor();
+    assert.equal(await page.getByText("Couldn't find a source that explains").count(), 1);
+    await page.getByText('2 points left out because no source backed them.').waitFor();
+  } finally {
+    await context.close();
+  }
+});
+
+test('liner notes count the sourced points left out past the limit', async () => {
+  const { page, context } = await linerNotesPage((route) =>
+    route.fulfill({ json: { ...linerNotes(), overflow: 2 } }),
+  );
+
+  try {
+    await findLinerNotes(page);
+    await page.getByText('2 more sourced points left out to keep the notes short.').waitFor();
+  } finally {
+    await context.close();
+  }
+});
+
 test('the Listen link says when the service lacks the song or could not check it', async () => {
   const answers = [
     linerNotes({ status: 'not_found', track: null }),
     linerNotes({ status: 'unchecked', track: null }),
+    linerNotes({ status: 'no_artist', track: null }),
   ];
 
   const { page, context } = await linerNotesPage(
@@ -2124,6 +2226,8 @@ test('the Listen link says when the service lacks the song or could not check it
     assert.equal(await page.getByRole('link', { name: /Listen on/ }).count(), 0);
     await page.getByRole('button', { name: 'Find liner notes' }).click();
     await page.getByText("Couldn't check Apple Music for this song.").waitFor();
+    await page.getByRole('button', { name: 'Find liner notes' }).click();
+    await page.getByText('Add the artist to find it on Apple Music.').waitFor();
   } finally {
     await context.close();
   }

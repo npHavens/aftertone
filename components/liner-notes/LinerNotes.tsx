@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { SiteHeader } from '@/components/layout/SiteHeader';
 import { useSession } from '@/hooks/useSession';
 import { api, ApiError, errorMessage, serviceLink } from '@/lib/api';
+import { serviceName } from '@/lib/utils';
 import type { SongMeaning } from '@/types';
 
 type Finding = SongMeaning['findings'][number];
@@ -18,7 +19,8 @@ const findingGroups: { kind: Finding['kind']; heading: string }[] = [
 
 function resultMessage(notes: SongMeaning): string {
   if (!notes.song) return "Couldn't find that song. Check the spelling, or add the artist.";
-  if (!notes.findings.length) return `Couldn't find a source that explains ${notes.song.title}.`;
+  if (!notes.findings.length)
+    return `Couldn't find a source that explains ${notes.song.title}. Try adding the artist, or check the spelling.`;
   const points = notes.findings.length === 1 ? 'point' : 'points';
   const sources = notes.sources.length === 1 ? 'source' : 'sources';
 
@@ -29,6 +31,12 @@ function unsourcedNote(count: number): string {
   return count === 1
     ? '1 point left out because no source backed it.'
     : `${count} points left out because no source backed them.`;
+}
+
+function overflowNote(count: number): string {
+  return count === 1
+    ? '1 more sourced point left out to keep the notes short.'
+    : `${count} more sourced points left out to keep the notes short.`;
 }
 
 function SourceMarks({ ids, sources }: { ids: number[]; sources: Source[] }) {
@@ -51,15 +59,19 @@ function SourceMarks({ ids, sources }: { ids: number[]; sources: Source[] }) {
   });
 }
 
+// What the Listen link says when there's no track to link to.
+function listenNote(status: 'not_found' | 'unchecked' | 'no_artist', service: string): string {
+  if (status === 'not_found') return `Not on ${service}.`;
+  if (status === 'no_artist') return `Add the artist to find it on ${service}.`;
+
+  return `Couldn't check ${service} for this song.`;
+}
+
 function ListenLink({ notes, service }: { notes: SongMeaning; service: string }) {
   const listen = notes.listen;
   if (!listen) return null;
   if (listen.status !== 'found')
-    return listen.status === 'not_found' ? (
-      <p className="helper">Not on {service}.</p>
-    ) : (
-      <p className="helper">Couldn&apos;t check {service} for this song.</p>
-    );
+    return <p className="helper">{listenNote(listen.status, service)}</p>;
   const link = serviceLink(listen.track.url);
   if (!link) return <p className="helper">{service} has this song.</p>;
 
@@ -92,12 +104,6 @@ function NotesResult({ notes, service }: { notes: SongMeaning; service: string }
           </p>
         </section>
       )}
-      {!notes.findings.length && (
-        <p className="helper">
-          Couldn&apos;t find a source that explains this song&apos;s meaning. Try adding the artist,
-          or check the spelling.
-        </p>
-      )}
       {findingGroups.map((group) => {
         const findings = notes.findings.filter((finding) => finding.kind === group.kind);
         if (!findings.length) return null;
@@ -116,6 +122,7 @@ function NotesResult({ notes, service }: { notes: SongMeaning; service: string }
           </section>
         );
       })}
+      {notes.overflow > 0 && <p className="helper">{overflowNote(notes.overflow)}</p>}
       {notes.unsourced > 0 && <p className="helper">{unsourcedNote(notes.unsourced)}</p>}
       {notes.sources.length > 0 && (
         <section className="finding-group">
@@ -136,19 +143,32 @@ function NotesResult({ notes, service }: { notes: SongMeaning; service: string }
   );
 }
 
+// Google's Search Suggestions, which its grounding terms require showing with grounded results.
+// The HTML is Google's, shown as it came in a frame that can't run scripts or reach this page;
+// the base target opens its links in a new tab.
+function SearchSuggestions({ html }: { html: string }) {
+  return (
+    <iframe
+      className="search-suggestions"
+      title="Google Search Suggestions"
+      sandbox="allow-popups allow-popups-to-escape-sandbox"
+      srcDoc={'<base target="_blank">' + html}
+    />
+  );
+}
+
 // Finds where a song's meaning has been talked about. Only what the user types is sent; the
 // backend looks the song up in their music service afterwards, for the Listen link.
 export function LinerNotes() {
-  const { session, loading, refresh } = useSession();
+  const { session, loading, error: sessionError, refresh } = useSession();
   const [title, setTitle] = useState('');
   const [artist, setArtist] = useState('');
   const [notes, setNotes] = useState<SongMeaning | null>(null);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const controller = useRef<AbortController | null>(null);
-  const service = session?.service === 'apple-music' ? 'Apple Music' : 'Spotify';
-  // The backend's recognition capability means Gemini is configured.
-  const geminiReady = !!session?.capabilities.recognition;
+  const service = serviceName(session);
+  const geminiReady = !!session?.capabilities.gemini;
 
   useEffect(() => () => controller.current?.abort(), []);
 
@@ -190,12 +210,7 @@ export function LinerNotes() {
       <a className="skip-link" href="#liner-notes">
         Skip to liner notes
       </a>
-      <SiteHeader current="liner-notes">
-        <span className="connection-indicator">
-          <span className={session?.authenticated ? 'status-light connected' : 'status-light'} />
-          {session?.authenticated ? `${service} connected` : 'Not connected'}
-        </span>
-      </SiteHeader>
+      <SiteHeader current="liner-notes" session={session} />
       <main id="liner-notes" className="liner-notes">
         <section className="liner-intro">
           <p className="small-tag">The story behind the song.</p>
@@ -213,7 +228,15 @@ export function LinerNotes() {
               Checking your connection…
             </p>
           )}
-          {!loading && !session?.authenticated && (
+          {!loading && sessionError && (
+            <div className="alert" role="alert">
+              {sessionError}
+              <button className="text-button" onClick={() => void refresh()}>
+                Retry connection check
+              </button>
+            </div>
+          )}
+          {!loading && !sessionError && !session?.authenticated && (
             <div className="liner-connect">
               <p>
                 Connect Spotify or Apple Music first. Liner notes use your connection to link to the
@@ -256,15 +279,14 @@ export function LinerNotes() {
             </form>
           )}
           {session?.authenticated && !geminiReady && (
-            <p className="helper">
-              Liner notes need Gemini configured on the local backend, as photo recognition does.
-            </p>
+            <p className="helper">Liner notes need Gemini configured on the local backend.</p>
           )}
           <p id="liner-status" role="status" className="liner-status">
             {message}
           </p>
         </section>
         {notes && <NotesResult notes={notes} service={service} />}
+        {notes?.searchSuggestions && <SearchSuggestions html={notes.searchSuggestions} />}
       </main>
     </div>
   );

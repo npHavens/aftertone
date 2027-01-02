@@ -25,7 +25,14 @@ from pydantic import BaseModel, Field, StringConstraints
 from starlette.middleware.base import RequestResponseEndpoint
 
 from .core import Operation, Problem, PublishPayload, RateLimiter, Session, Settings, Store
-from .meaning import MalformedNotes, MeaningNotes, meaning_prompt, notes_from_response
+from .meaning import (
+    BlockedNotes,
+    GroundedNotes,
+    MalformedNotes,
+    finish_reason,
+    meaning_prompt,
+    notes_from_response,
+)
 from .providers import (
     MALFORMED_CATALOG_ERRORS,
     ProviderAlbum,
@@ -184,14 +191,15 @@ class ListenLink(TypedDict):
     """Whether the user's music service has the song liner notes found.
 
     status is found with the matching track, not_found when the catalog had no matching song,
-    or unchecked when the lookup failed or the song's artist isn't known.
+    unchecked when the lookup failed, or no_artist when the song's artist isn't known, so it
+    wasn't looked up.
     """
 
-    status: Literal["found", "not_found", "unchecked"]
+    status: Literal["found", "not_found", "unchecked", "no_artist"]
     track: ProviderTrack | None
 
 
-class SongMeaningResult(MeaningNotes):
+class SongMeaningResult(GroundedNotes):
     """Liner notes for a song, and where to listen to it; listen is None without a song.
 
     The frontend's SongMeaning in types/index.ts mirrors it; change both together.
@@ -265,6 +273,20 @@ def normalize_image(raw: bytes) -> bytes:
     except Exception as error:
         # Pillow raises many exception types for corrupt files; all mean the upload is unusable.
         raise Problem("invalid_upload", "This file is not a supported, readable image.") from error
+
+
+def is_lookup_failure(error: BaseException) -> bool:
+    """Return whether a failed catalog lookup should leave only its song unchecked.
+
+    Timeouts, provider errors and malformed replies do. A malformed reply is usually already a
+    Problem, but a track whose title or artist isn't text fails the match with one of
+    MALFORMED_CATALOG_ERRORS. Authorization failures don't, because every later catalog call
+    would fail the same way: they're raised so the user is asked to reconnect. Anything else is
+    a bug and is raised too.
+    """
+    if isinstance(error, Problem) and error.code in RECONNECT_CODES:
+        return False
+    return isinstance(error, (Problem, TimeoutError, *MALFORMED_CATALOG_ERRORS))
 
 
 def failure_reason(result: BaseException) -> str:
@@ -607,6 +629,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def cancelled(purpose: GeminiPurpose) -> Problem:
         return Problem("cancelled", purpose.capitalize() + " was cancelled.", 499)
 
+    def unavailable(purpose: GeminiPurpose) -> Problem:
+        return Problem(purpose + "_unavailable", GEMINI_FAILURES[purpose], 502, True)
+
     async def call_gemini(
         request: Request,
         started: float,
@@ -646,9 +671,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             error.status,
                             error.message,
                         )
-                        raise Problem(
-                            purpose + "_unavailable", GEMINI_FAILURES[purpose], 502, True
-                        ) from error
+                        raise unavailable(purpose) from error
                     logger.warning(
                         "Vertex is busy (%s %s) on %s attempt %d of %d: %s",
                         error.code,
@@ -660,9 +683,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     )
                     vertex_busy_error = error
                 except Exception as error:
-                    raise Problem(
-                        purpose + "_unavailable", GEMINI_FAILURES[purpose], 502, True
-                    ) from error
+                    raise unavailable(purpose) from error
         raise Problem(
             purpose + "_busy", "Gemini is busy right now. Try again in a moment.", 503, True
         ) from vertex_busy_error
@@ -689,10 +710,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # A reply with no text, such as a blocked one, fails like invalid JSON.
             return reply.model_validate_json(response.text or "")
         except Exception as error:
-            raise Problem(purpose + "_unavailable", GEMINI_FAILURES[purpose], 502, True) from error
+            raise unavailable(purpose) from error
 
     def require_gemini() -> None:
-        if not settings.capabilities()["recognition"]:
+        if not settings.capabilities()["gemini"]:
             raise Problem(
                 "setup_required",
                 "Configure a verified Vertex project, location, exact Gemini model and local ADC.",
@@ -805,16 +826,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             song: SongProposal, result: ProviderTrack | None | BaseException
         ) -> DescribedSong:
             # A failed lookup leaves only its song unchecked, like a failed catalog search
-            # after recognition. Authorization failures are raised, because every lookup would
-            # fail the same way. A malformed response is already a Problem, but a track whose
-            # title or artist isn't text still fails the match with a MALFORMED_CATALOG_ERRORS.
+            # after recognition; is_lookup_failure() says which failures are raised instead.
             proposal: ProposedSong = {"artist": song.artist, "title": song.title}
-            if isinstance(result, Problem) and result.code in RECONNECT_CODES:
-                raise result
-            if isinstance(result, (Problem, TimeoutError, *MALFORMED_CATALOG_ERRORS)):
-                return {"proposal": proposal, "status": "lookup_failed", "track": None}
             if isinstance(result, BaseException):
-                raise result
+                if not is_lookup_failure(result):
+                    raise result
+                return {"proposal": proposal, "status": "lookup_failed", "track": None}
             if result is None:
                 return {"proposal": proposal, "status": "not_found", "track": None}
             return {"proposal": proposal, "status": "found", "track": result}
@@ -990,13 +1007,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """Look up the song liner notes found, so the page can link to it.
 
         Only Gemini's identification reaches the catalog; nothing from the catalog goes back to
-        Gemini. A failed lookup leaves the song unchecked instead of failing the notes.
+        Gemini. A failed lookup leaves the song unchecked instead of failing the notes, except
+        where is_lookup_failure() says to raise, such as an expired connection.
         """
         if not artist:
-            return {"status": "unchecked", "track": None}
+            return {"status": "no_artist", "track": None}
         try:
             track = await providers.find_track(session, artist, title, SONG_LOOKUP_TIMEOUT_SECONDS)
-        except (Problem, TimeoutError, *MALFORMED_CATALOG_ERRORS) as error:
+        except Exception as error:
+            if not is_lookup_failure(error):
+                raise
             logger.warning("Liner notes couldn't check the catalog: %s", failure_reason(error))
             return {"status": "unchecked", "track": None}
         if track is None:
@@ -1016,9 +1036,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response = await call_gemini(request, started, "meaning", [prompt], config)
         try:
             notes = notes_from_response(response)
+        except BlockedNotes as error:
+            # Only Vertex's reason is logged, never the song or the reply.
+            logger.warning("Vertex blocked the liner notes: %s", error.reason)
+            blocked = Problem("meaning_blocked", "Gemini wouldn't answer for this song.", 502)
+            raise blocked from error
         except MalformedNotes as error:
-            logger.warning("Gemini's liner notes had neither a SONG nor a NOT_FOUND line.")
-            raise Problem("meaning_unavailable", GEMINI_FAILURES["meaning"], 502, True) from error
+            logger.warning(
+                "Gemini's liner notes had no SONG or NOT_FOUND line (finish reason: %s).",
+                finish_reason(response) or "not given",
+            )
+            raise unavailable("meaning") from error
         if notes["unsourced"]:
             logger.info("Liner notes left out %d unsourced findings.", notes["unsourced"])
         if await request.is_disconnected():

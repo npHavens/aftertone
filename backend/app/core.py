@@ -87,6 +87,9 @@ class Capabilities(TypedDict):
 
     spotify: bool
     appleMusic: bool
+    # Gemini is configured: describe a playlist and liner notes need only this.
+    gemini: bool
+    # Photo recognition is available. It needs only Gemini for now, but photos keep their own flag.
     recognition: bool
 
 
@@ -180,6 +183,7 @@ class Settings:
     def capabilities(self) -> Capabilities:
         """Report which features are configured."""
         key = bool(self.encryption_key)
+        gemini = bool(self.project and self.location and self.model and self.vertex_verified)
         return {
             "spotify": key
             and bool(self.spotify_id)
@@ -188,9 +192,8 @@ class Settings:
             "appleMusic": key
             and all([self.apple_team, self.apple_key])
             and self.apple_signing_key is not None,
-            "recognition": bool(
-                self.project and self.location and self.model and self.vertex_verified
-            ),
+            "gemini": gemini,
+            "recognition": gemini,
         }
 
 

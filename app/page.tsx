@@ -304,12 +304,7 @@ export default function Home() {
       <a className="skip-link" href="#workspace">
         Skip to playlist builder
       </a>
-      <SiteHeader current="playlists">
-        <span className="connection-indicator">
-          <span className={session?.authenticated ? 'status-light connected' : 'status-light'} />
-          {session?.authenticated ? `${service} connected` : 'Your personal mixtape maker'}
-        </span>
-      </SiteHeader>
+      <SiteHeader current="playlists" session={session} />
       <main id="workspace">
         <ConnectionReturnNotice connected={!!session?.authenticated} />
         <Hero />
@@ -505,7 +500,7 @@ export default function Home() {
                 <DescribeForm
                   key={describeFormKey}
                   connected={!!session?.authenticated}
-                  available={!!session?.capabilities.recognition}
+                  available={!!session?.capabilities.gemini}
                   locked={locked}
                   describing={describer.describing}
                   described={hasDescribed}

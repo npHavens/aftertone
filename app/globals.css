@@ -972,6 +972,14 @@ summary {
   margin-left: 8px;
   color: var(--muted);
 }
+/* Google's chips can't size the frame without scripts, so it gets room for one row. */
+.search-suggestions {
+  display: block;
+  width: 100%;
+  height: 80px;
+  margin-top: 16px;
+  border: 0;
+}
 .skip-link {
   position: absolute;
   left: 12px;

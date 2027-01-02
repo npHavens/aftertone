@@ -1,11 +1,17 @@
 import Link from 'next/link';
-import type { ReactNode } from 'react';
+import { serviceName } from '@/lib/utils';
+import type { Session } from '@/types';
 
 export type SitePage = 'playlists' | 'liner-notes';
 
-// The wordmark and the links between Aftertone's pages. children go at the far end, such as the
-// connection indicator.
-export function SiteHeader({ current, children }: { current: SitePage; children?: ReactNode }) {
+// What the connection indicator says on each page before a service is connected.
+const signedOutLabels: Record<SitePage, string> = {
+  playlists: 'Your personal mixtape maker',
+  'liner-notes': 'Not connected',
+};
+
+// The wordmark, the links between Aftertone's pages and the connection indicator.
+export function SiteHeader({ current, session }: { current: SitePage; session: Session | null }) {
   return (
     <header className="site-header">
       <Link className="wordmark" href="/" aria-label="Aftertone home">
@@ -20,7 +26,10 @@ export function SiteHeader({ current, children }: { current: SitePage; children?
           Liner notes
         </Link>
       </nav>
-      {children}
+      <span className="connection-indicator">
+        <span className={session?.authenticated ? 'status-light connected' : 'status-light'} />
+        {session?.authenticated ? `${serviceName(session)} connected` : signedOutLabels[current]}
+      </span>
     </header>
   );
 }

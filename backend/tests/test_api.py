@@ -386,6 +386,7 @@ VERIFIED_VERTEX = {
 def test_recognition_uses_the_explicitly_configured_model(model):
     settings = Settings(**{**VERIFIED_VERTEX, "model": model})
     assert settings.capabilities()["recognition"] is True
+    assert settings.capabilities()["gemini"] is True
 
 
 @pytest.mark.parametrize(
@@ -395,6 +396,7 @@ def test_recognition_uses_the_explicitly_configured_model(model):
 def test_recognition_stays_off_until_vertex_is_fully_configured(incomplete):
     settings = Settings(**{**VERIFIED_VERTEX, **incomplete})
     assert settings.capabilities()["recognition"] is False
+    assert settings.capabilities()["gemini"] is False
 
 
 def test_setup_gates_and_input_validation(setup):
@@ -3047,11 +3049,20 @@ def test_unexpected_image_decoding_errors_are_invalid_uploads(monkeypatch):
     assert raised.value.code == "invalid_upload"
 
 
-def grounded(text, chunks=(), supports=()):
+def grounded(
+    text,
+    chunks=(),
+    supports=(),
+    finish=genai.types.FinishReason.STOP,
+    suggestions=None,
+    part_index=None,
+):
     """A Gemini reply with one text part and grounding metadata, shaped as Vertex returns it.
 
     chunks are (uri, title, domain) search results. supports are (start, end, chunk indices),
-    with start and end in UTF-8 bytes of text.
+    with start and end in UTF-8 bytes of text, in the part part_index names (None means 0, as
+    Vertex leaves zero out). finish is the finish reason, and suggestions the Search Suggestions
+    HTML.
     """
     metadata = SimpleNamespace(
         grounding_chunks=[
@@ -3060,15 +3071,18 @@ def grounded(text, chunks=(), supports=()):
         ],
         grounding_supports=[
             SimpleNamespace(
-                segment=SimpleNamespace(part_index=None, start_index=start, end_index=end),
+                segment=SimpleNamespace(part_index=part_index, start_index=start, end_index=end),
                 grounding_chunk_indices=list(indices),
             )
             for start, end, indices in supports
         ],
+        search_entry_point=SimpleNamespace(rendered_content=suggestions) if suggestions else None,
     )
     part = SimpleNamespace(text=text, thought=None)
-    candidate = SimpleNamespace(content=SimpleNamespace(parts=[part]), grounding_metadata=metadata)
-    return SimpleNamespace(candidates=[candidate], text=text)
+    candidate = SimpleNamespace(
+        content=SimpleNamespace(parts=[part]), grounding_metadata=metadata, finish_reason=finish
+    )
+    return SimpleNamespace(candidates=[candidate], prompt_feedback=None, text=text)
 
 
 def span(text, sentence):
@@ -3095,12 +3109,21 @@ HARVEST_MOON_NOTES = (
 )
 
 
-def harvest_moon_reply():
+# Google's HTML for the search chips, which the API passes through untouched.
+SUGGESTIONS = (
+    '<div class="container"><a class="chip" '
+    'href="https://www.google.com/search?q=harvest+moon+meaning">harvest moon meaning</a></div>'
+)
+
+
+def harvest_moon_reply(**options):
     text = HARVEST_MOON_NOTES
     return grounded(
         text,
         HARVEST_MOON_SEARCH,
         [(*span(text, ARTIST_POINT), [0]), (*span(text, ANNOTATION_POINT), [1, 0])],
+        suggestions=SUGGESTIONS,
+        **options,
     )
 
 
@@ -3140,6 +3163,8 @@ def test_liner_notes_link_each_finding_to_its_sources_and_the_song(recognition):
         {"id": 2, "title": "genius.com", "domain": "genius.com", "url": ANNOTATIONS},
     ]
     assert body["unsourced"] == 1
+    assert body["overflow"] == 0
+    assert body["searchSuggestions"] == SUGGESTIONS
     assert body["listen"]["status"] == "found"
     assert body["listen"]["track"]["id"] == "moon1"
     assert searches == ["Neil Young Harvest Moon"]
@@ -3159,7 +3184,7 @@ def test_liner_notes_send_gemini_only_the_song_the_user_typed(recognition):
     assert song_meaning(client, "  Harvest Moon ", "Neil Young").status_code == 200
     assert len(model.calls) == 1
     [prompt] = model.calls[0]["contents"]
-    assert prompt.endswith("<song>\nTitle: Harvest Moon\nArtist: Neil Young\n</song>")
+    assert prompt.endswith("<song>\nSong title: Harvest Moon\nPerformer: Neil Young\n</song>")
     # The catalog is read only after Gemini answers, so none of it can be in the prompt.
     assert "moon1" not in prompt
     assert "Remastered" not in prompt
@@ -3170,7 +3195,29 @@ def test_liner_notes_without_an_artist_say_so_in_the_prompt(recognition):
     client, model = recognition
     model.response = grounded("NOT_FOUND: No song by that name.")
     assert song_meaning(client, "Some song", "").status_code == 200
-    assert model.calls[0]["contents"][0].endswith("Title: Some song\nArtist: not given\n</song>")
+    assert model.calls[0]["contents"][0].endswith(
+        "Song title: Some song\nPerformer: not given\n</song>"
+    )
+
+
+def test_a_reply_that_restates_the_song_it_was_given_adds_no_finding(recognition):
+    client, model = recognition
+    # Restated in the labels earlier prompts used; "Artist:" must not read as the ARTIST tag.
+    restated = "Title: Harvest Moon\nArtist: Neil Young\n"
+    text = restated + HARVEST_MOON_NOTES
+    model.response = grounded(
+        text,
+        HARVEST_MOON_SEARCH,
+        [
+            (*span(text, "Artist: Neil Young"), [0]),
+            (*span(text, ARTIST_POINT), [0]),
+            (*span(text, ANNOTATION_POINT), [1]),
+        ],
+    )
+    use_catalog(client, search_results())
+    body = song_meaning(client).json()
+    assert [finding["text"] for finding in body["findings"]] == [ARTIST_POINT, ANNOTATION_POINT]
+    assert body["unsourced"] == 1
 
 
 def test_a_finding_whose_only_source_isnt_https_is_left_out(recognition):
@@ -3217,6 +3264,8 @@ def test_a_song_gemini_cant_find_has_no_notes_and_no_catalog_lookup(recognition)
         "findings": [],
         "sources": [],
         "unsourced": 0,
+        "overflow": 0,
+        "searchSuggestions": None,
         "listen": None,
     }
     assert lookups == []
@@ -3224,7 +3273,9 @@ def test_a_song_gemini_cant_find_has_no_notes_and_no_catalog_lookup(recognition)
 
 # A reply that ignores the format, and one with no text.
 @pytest.mark.parametrize("text", ["Harvest Moon is about love.", ""])
-def test_liner_notes_without_a_song_or_not_found_line_are_a_retryable_failure(recognition, text):
+def test_liner_notes_without_a_song_or_not_found_line_are_a_retryable_failure(
+    recognition, text, caplog
+):
     client, model = recognition
     model.response = grounded(text)
     lookups = []
@@ -3234,14 +3285,95 @@ def test_liner_notes_without_a_song_or_not_found_line_are_a_retryable_failure(re
     assert response.json()["code"] == "meaning_unavailable"
     assert response.json()["retryable"] is True
     assert lookups == []
+    assert "had no SONG or NOT_FOUND line (finish reason: STOP)" in caplog.text
 
 
-def test_a_blocked_liner_notes_reply_is_a_retryable_failure(recognition):
+def test_a_reply_with_no_candidate_is_a_retryable_failure(recognition):
     client, model = recognition
-    model.response = SimpleNamespace(candidates=None, text=None)
+    model.response = SimpleNamespace(candidates=None, prompt_feedback=None, text=None)
     response = song_meaning(client)
     assert response.status_code == 502
     assert response.json()["code"] == "meaning_unavailable"
+    assert response.json()["retryable"] is True
+
+
+def test_a_blocked_prompt_fails_without_a_retry(recognition, caplog):
+    client, model = recognition
+    feedback = SimpleNamespace(block_reason=genai.types.BlockedReason.PROHIBITED_CONTENT)
+    model.response = SimpleNamespace(candidates=None, prompt_feedback=feedback, text=None)
+    response = song_meaning(client)
+    assert response.status_code == 502
+    body = response.json()
+    assert body["code"] == "meaning_blocked"
+    assert body["message"] == "Gemini wouldn't answer for this song."
+    assert body["retryable"] is False
+    assert "Vertex blocked the liner notes: PROHIBITED_CONTENT" in caplog.text
+    assert "Harvest Moon" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "finish", [genai.types.FinishReason.SAFETY, genai.types.FinishReason.RECITATION]
+)
+def test_a_reply_stopped_for_its_content_fails_without_a_retry(recognition, finish, caplog):
+    client, model = recognition
+    model.response = harvest_moon_reply(finish=finish)
+    lookups = []
+    use_catalog(client, lambda request: lookups.append(request))
+    response = song_meaning(client)
+    assert response.status_code == 502
+    assert response.json()["code"] == "meaning_blocked"
+    assert response.json()["retryable"] is False
+    assert f"Vertex blocked the liner notes: {finish.value}" in caplog.text
+    assert ARTIST_POINT not in caplog.text
+    assert lookups == []
+
+
+def test_a_reply_cut_off_at_the_token_limit_loses_its_unfinished_last_line(recognition):
+    client, model = recognition
+    cut = "Genius annotators read the moon as"
+    text = f"SONG: Harvest Moon | Neil Young\nARTIST: {ARTIST_POINT}\nANNOTATION: {cut}"
+    model.response = grounded(
+        text,
+        HARVEST_MOON_SEARCH,
+        [(*span(text, ARTIST_POINT), [0]), (*span(text, cut), [1])],
+        finish=genai.types.FinishReason.MAX_TOKENS,
+    )
+    use_catalog(client, search_results())
+    body = song_meaning(client).json()
+    assert body["findings"] == [{"kind": "artist", "text": ARTIST_POINT, "sources": [1]}]
+    assert body["unsourced"] == 0
+
+
+def test_liner_notes_skip_thought_parts_and_match_supports_in_their_own_part(recognition):
+    client, model = recognition
+    model.response = harvest_moon_reply(part_index=1)
+    thought = SimpleNamespace(text="SONG: A Guess | Someone\nARTIST: A thought.\n", thought=True)
+    model.response.candidates[0].content.parts.insert(0, thought)
+    use_catalog(client, search_results())
+    body = song_meaning(client).json()
+    assert body["song"] == {"title": "Harvest Moon", "artist": "Neil Young"}
+    assert [finding["text"] for finding in body["findings"]] == [ARTIST_POINT, ANNOTATION_POINT]
+    assert body["unsourced"] == 1
+
+
+def test_liner_notes_abandoned_during_the_model_call_look_nothing_up(recognition, monkeypatch):
+    client, model = recognition
+    model.response = harvest_moon_reply()
+    checks = []
+    lookups = []
+
+    async def is_disconnected(self):
+        # Connected for the check before the model call, gone by the one after it.
+        checks.append(True)
+        return len(checks) > 1
+
+    monkeypatch.setattr(Request, "is_disconnected", is_disconnected)
+    use_catalog(client, lambda request: lookups.append(request))
+    response = song_meaning(client)
+    assert response.status_code == 499
+    assert response.json()["code"] == "cancelled"
+    assert len(model.calls) == 1
+    assert lookups == []
 
 
 def test_liner_notes_need_a_connected_service(setup):
@@ -3312,6 +3444,21 @@ def test_a_failed_catalog_lookup_leaves_the_notes_and_the_song_unchecked(
     assert "SECRET_ACCESS" not in caplog.text
 
 
+def test_an_expired_connection_fails_the_liner_notes(recognition):
+    client, model = recognition
+    model.response = harvest_moon_reply()
+    raw, _ = client.app.state.store.create(
+        {"service": "apple-music", "user_token": "expired", "storefront": "us"}
+    )
+    client.cookies.set(COOKIE, raw)
+    client.app.state.providers.developer_token = lambda: "developer"
+    use_catalog(client, lambda request: httpx.Response(401))
+    response = song_meaning(client)
+    # Every later lookup would fail the same way, so the page asks the user to reconnect.
+    assert response.status_code == 401
+    assert response.json()["code"] == "provider_authorization"
+
+
 def test_a_song_found_without_its_artist_isnt_looked_up(recognition):
     client, model = recognition
     text = f"SONG: Harvest Moon\nARTIST: {ARTIST_POINT}\n"
@@ -3320,5 +3467,5 @@ def test_a_song_found_without_its_artist_isnt_looked_up(recognition):
     use_catalog(client, lambda request: lookups.append(request))
     body = song_meaning(client, "Harvest Moon", "").json()
     assert body["song"] == {"title": "Harvest Moon", "artist": ""}
-    assert body["listen"] == {"status": "unchecked", "track": None}
+    assert body["listen"] == {"status": "no_artist", "track": None}
     assert lookups == []
