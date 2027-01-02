@@ -6,9 +6,10 @@ import asyncio
 import logging
 import re
 import time
+from collections.abc import Coroutine
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Any, TypedDict
+from typing import Any, TypedDict, TypeVar
 from urllib.parse import urlparse
 
 import httpx
@@ -76,6 +77,7 @@ PREFLIGHT_FAILED = (
 
 # A JSON object from Spotify or Apple Music. Only the fields the adapters read are relied on.
 ProviderJSON = dict[str, Any]
+Result = TypeVar("Result")
 
 
 class ProviderTrack(TypedDict):
@@ -121,6 +123,29 @@ def unavailable_track() -> Problem:
 def invalid_response() -> Problem:
     """Return the error for a music service response that isn't a JSON object."""
     return Problem("provider_error", "The music service returned an invalid response.", 502)
+
+
+async def finish_even_if_cancelled(work: Coroutine[Any, Any, Result]) -> Result:
+    """Await work to the end even if the caller is cancelled meanwhile, then pass that on.
+
+    work runs as its own task, so a cancellation doesn't interrupt it, and the caller waits for
+    it either way, so it's never left running on its own. A cancellation that arrived meanwhile
+    is raised once work has finished, in place of its result or error.
+    """
+    task = asyncio.create_task(work)
+    cancellation: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            # Unlike awaiting the task itself, wait() doesn't cancel it when this call is.
+            await asyncio.wait([task])
+        except asyncio.CancelledError as error:
+            cancellation = error
+    if cancellation is None:
+        return task.result()
+    if not task.cancelled():
+        # Mark an error as seen, so asyncio doesn't log it as never retrieved.
+        task.exception()
+    raise cancellation
 
 
 def joined_text(*parts: object) -> str:
@@ -369,35 +394,11 @@ class Providers:
                 # Re-read under the lock so concurrent calls see a token another call refreshed.
                 data = self.current_data(session)
                 if data.get("expires", 0) <= time.time() + 60:
-                    try:
-                        token = await self.send(
-                            "POST",
-                            "https://accounts.spotify.com/api/token",
-                            data={
-                                "grant_type": "refresh_token",
-                                "refresh_token": data["refresh_token"],
-                                "client_id": self.settings.spotify_id,
-                            },
-                        )
-                    except Problem as error:
-                        error.write_not_started = True
-                        raise
-                    if not token.get("access_token") or not isinstance(
-                        token.get("expires_in"), (int, float)
-                    ):
-                        raise Problem(
-                            "provider_authorization",
-                            "Spotify did not return a valid authorization. Reconnect.",
-                            401,
-                        )
-                    data.update(
-                        {
-                            "access_token": token["access_token"],
-                            "expires": time.time() + token["expires_in"],
-                            "refresh_token": token.get("refresh_token", data["refresh_token"]),
-                        }
-                    )
-                    self.store.save(session)
+                    # Spotify can rotate the refresh token, and only its reply carries the new
+                    # one. Cancelling the caller, such as a publish, mid-refresh would lose it
+                    # and force a reconnect, so the refresh always finishes and is saved first,
+                    # still under the lock.
+                    await finish_even_if_cancelled(self.refresh_spotify_token(session, data))
             base = "https://api.spotify.com/v1"
             headers = {"Authorization": "Bearer " + data["access_token"]}
         else:
@@ -414,6 +415,36 @@ class Providers:
         else:
             url = base + path
         return await self.send(method, url, headers=headers, **kwargs)
+
+    async def refresh_spotify_token(self, session: Session, data: SessionData) -> None:
+        """Exchange the session's refresh token for a new access token, and save both."""
+        try:
+            token = await self.send(
+                "POST",
+                "https://accounts.spotify.com/api/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": data["refresh_token"],
+                    "client_id": self.settings.spotify_id,
+                },
+            )
+        except Problem as error:
+            error.write_not_started = True
+            raise
+        if not token.get("access_token") or not isinstance(token.get("expires_in"), (int, float)):
+            raise Problem(
+                "provider_authorization",
+                "Spotify did not return a valid authorization. Reconnect.",
+                401,
+            )
+        data.update(
+            {
+                "access_token": token["access_token"],
+                "expires": time.time() + token["expires_in"],
+                "refresh_token": token.get("refresh_token", data["refresh_token"]),
+            }
+        )
+        self.store.save(session)
 
     def album_shape(self, item: ProviderJSON, service: ServiceName) -> ProviderAlbum:
         """Convert a Spotify or Apple Music album into the app's album, with no tracks yet."""
@@ -607,9 +638,10 @@ class Providers:
                     if not isinstance(error, Exception):
                         raise
 
-        # A failure doesn't cancel the running checks, because one may be saving a refreshed
-        # Spotify token. With return_exceptions, gather waits until every check has stopped before
-        # it raises a worker's error or the publish's cancellation, so none is left running.
+        # A failure doesn't cancel the running checks; they finish first. Cancelling the publish
+        # does, though a check refreshing the Spotify token finishes and saves the refresh first
+        # (see request()). With return_exceptions, gather waits until every check has stopped
+        # before it raises a worker's error or the publish's cancellation, so none is left running.
         # KeyboardInterrupt and SystemExit are different: they stop the event loop at once.
         results = await asyncio.gather(
             *(worker() for _ in range(VALIDATION_CONCURRENCY)), return_exceptions=True

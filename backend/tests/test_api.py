@@ -545,6 +545,78 @@ def test_spotify_refresh_rotates_and_reuses_token(setup):
     assert stored["data"]["refresh_token"] == "new-refresh"
 
 
+def test_cancelling_a_call_mid_refresh_still_saves_the_rotated_token_once(setup):
+    app, client = setup
+    session = connect(app, client)
+    session["data"]["expires"] = 0
+    app.state.store.save(session)
+    providers = app.state.providers
+    sent = []
+
+    async def cancel_mid_refresh():
+        refreshing = asyncio.Event()
+
+        async def upstream(request):
+            sent.append(request)
+            if request.url.host != "accounts.spotify.com":
+                return httpx.Response(200, json={"id": "me"})
+            refreshing.set()
+            # Spotify has rotated the refresh token by now; only this reply carries the new one.
+            await asyncio.sleep(0.05)
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "new-access",
+                    "refresh_token": "new-refresh",
+                    "expires_in": 3600,
+                },
+            )
+
+        providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+        cancelled = asyncio.create_task(providers.request(session, "GET", "/me"))
+        await refreshing.wait()
+        cancelled.cancel()
+        # A call that starts meanwhile waits for the refresh instead of sending its own.
+        waiting = asyncio.create_task(providers.request(dict(session), "GET", "/me"))
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        assert await waiting == {"id": "me"}
+
+    asyncio.run(cancel_mid_refresh())
+    assert [request.url.host for request in sent] == ["accounts.spotify.com", "api.spotify.com"]
+    assert sent[1].headers["authorization"] == "Bearer new-access"
+    stored = app.state.store.get(client.cookies.get(COOKIE))
+    assert stored["data"]["refresh_token"] == "new-refresh"
+    assert stored["data"]["access_token"] == "new-access"
+
+
+def test_a_refresh_that_fails_after_its_caller_was_cancelled_raises_the_cancellation(setup):
+    app, client = setup
+    session = connect(app, client)
+    session["data"]["expires"] = 0
+    app.state.store.save(session)
+    providers = app.state.providers
+
+    async def cancel_mid_refresh():
+        refreshing = asyncio.Event()
+
+        async def upstream(request):
+            refreshing.set()
+            await asyncio.sleep(0.05)
+            return httpx.Response(400, json={"error": "invalid_grant"})
+
+        providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+        call = asyncio.create_task(providers.request(session, "GET", "/me"))
+        await refreshing.wait()
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    asyncio.run(cancel_mid_refresh())
+    stored = app.state.store.get(client.cookies.get(COOKIE))
+    assert stored["data"]["refresh_token"] == "SECRET_REFRESH"
+
+
 def test_apple_expired_authorization_requests_reconnect(setup):
     app, client = setup
     raw, _ = app.state.store.create(
