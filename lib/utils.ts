@@ -1,8 +1,15 @@
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
+import type { Session } from '@/types';
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
+}
+
+// The music service a session uses, by name, for copy such as "Listen on Spotify". Spotify is
+// the default before a service is connected.
+export function serviceName(session: Session | null): string {
+  return session?.service === 'apple-music' ? 'Apple Music' : 'Spotify';
 }
 
 export function formatDuration(totalSeconds: number): string {

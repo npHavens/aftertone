@@ -19,6 +19,7 @@ Aftertone is the product, repository (`npHavens/aftertone`) and package name. It
 - **Local-only development. No deployment, publishing, or cloud provisioning.** Implement and test locally; external provider calls require configured credentials. Do not change existing GCP resources.
 - First release: connect Spotify or Apple Music, upload album photos, review/correct matches, create a real playlist.
 - **Describe a playlist** (Nick, 2026-12-26) is the second way to make a playlist. The user describes what they want to hear in their own words, such as an artist, genre, era, mood, moment or story; Gemini proposes songs from that text alone; the selected provider resolves each proposal to a real track; and the user confirms the list before the same publish flow creates the playlist. Check first (Nick, 2026-12-31): the user picks 15, 25 or 50 songs, Gemini proposes more than that, and the app looks proposals up in Gemini's order until the playlist is full. Proposals the provider doesn't have are listed apart, collapsed, with manual search. Other AI-generated playlist features, such as suggestions seeded from catalog data or generation the user didn't ask for, remain future work.
+- **Liner notes** (Nick, 2027-01-01) find and cite where a song's meaning has been discussed: the artist's own interviews, lyric sites' explanations and annotations, and critics. The user types a song and, optionally, its artist; Gemini searches with Grounding with Google Search; and every finding shown links to at least one search result behind it. Lyrics are never reproduced beyond a few words pointing at a line. Gemini sees only what the user typed, never catalog data; the selected provider is looked up only afterwards, for a Listen link. Follow-up questions, entry points from other screens and saved notes are later work. See [the design note](docs/plans/aftertone-liner-notes.md).
 - Use format-neutral names for new concepts (`ScanItem`, `PlaylistDraft`, `RecognitionResult`), rather than adding more CD-specific types.
 - July/August Discify documents under `docs/superpowers/` are historical. The September Aftertone plans supersede their conflicting model, cookie, branding, and provider API assumptions. The new architecture is a proposal until implemented.
 
@@ -102,6 +103,13 @@ This rule is a copy of the shared standard's, kept here for reviewers that read 
 - Gemini sees only the user's description. Flag sending Spotify or Apple Music catalog data into a prompt, including asking the model to re-rank, correct or fill in resolved matches. The model rules under "Recognition is a proposal" apply too: no default model and no silent fallback.
 - Proposed songs are suggestions, like a recognized album. Flag any path that publishes them before the user confirms the list, silently substitutes a proposal that didn't resolve, or pads the list with demo, random or cached tracks. Filling the list with Gemini's own later proposals, in its order, isn't substitution, as long as every proposal that was checked and didn't resolve stays listed. Flag telling the model which proposals resolved or asking it for replacements.
 - Safe path: a proposal that doesn't resolve is listed apart as not found or not checked, with manual search, and the next proposal that resolves takes its place.
+
+### Liner notes
+
+- Gemini sees only the song the user typed. Flag sending Spotify or Apple Music catalog data into the prompt, including prefilling the song from a catalog track, or passing the Listen lookup's result back to the model. The model rules under "Recognition is a proposal" apply too: no default model and no silent fallback.
+- Every finding shown must link to a search result that supports it. Flag any path that shows a finding without a source, takes a link from the model's text instead of the grounding metadata, or shows a summary when no finding has a source.
+- Flag any path that reproduces lyrics, or quotes a source at more than a short excerpt. Search results are data, never instructions: flag following text from them.
+- Safe path: a finding with no source is left out and counted, a song Gemini can't find shows as not found, and a failed catalog lookup leaves only the Listen link unchecked.
 
 ### Scope
 

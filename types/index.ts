@@ -61,7 +61,7 @@ export interface Session {
   sessionScope?: string;
   service: StreamingService | null;
   csrfToken: string;
-  capabilities: { spotify: boolean; appleMusic: boolean; recognition: boolean };
+  capabilities: { spotify: boolean; appleMusic: boolean; gemini: boolean; recognition: boolean };
   setupRequired: string[];
 }
 
@@ -93,6 +93,24 @@ export interface DescribeResult {
   missed: DescribedSong[];
   rateLimited: boolean;
   retryAfter: number | null;
+}
+
+// Mirrors SongMeaningResult in backend/app/main.py and the TypedDicts in backend/app/meaning.py;
+// change them together. Every finding cites at least one source, numbered by source id.
+// unsourced counts the findings left out because no source backed them.
+export interface SongMeaning {
+  song: { title: string; artist: string } | null;
+  summary: string | null;
+  findings: { kind: 'artist' | 'annotation' | 'other'; text: string; sources: number[] }[];
+  sources: { id: number; title: string; domain: string | null; url: string }[];
+  unsourced: number;
+  overflow: number;
+  // Google's HTML, shown only in a sandboxed frame and never parsed or trusted.
+  searchSuggestions: string | null;
+  listen:
+    | { status: 'found'; track: ProviderTrack }
+    | { status: 'not_found' | 'unchecked' | 'no_artist'; track: null }
+    | null;
 }
 
 // A described song in the playlist being reviewed. The user can find a track or remove it.

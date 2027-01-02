@@ -99,7 +99,7 @@ function sessionJson(service: string | null) {
     service,
     sessionScope: 'test-session',
     csrfToken: 'test-csrf',
-    capabilities: { spotify: true, appleMusic: true, recognition: true },
+    capabilities: { spotify: true, appleMusic: true, gemini: true, recognition: true },
     setupRequired: [],
   };
 }
@@ -1883,6 +1883,387 @@ test('starting a new mix after a publish clears the description, songs and name'
     assert.equal(await page.getByLabel('Describe your playlist').isEnabled(), true);
     assert.equal(await page.getByLabel('Describe your playlist').inputValue(), '');
     assert.equal(await page.getByRole('radio', { name: '15' }).isChecked(), true);
+  } finally {
+    await context.close();
+  }
+});
+
+const redirect = 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/';
+
+// Liner notes as /api/song-meaning returns them, with the Listen link given.
+function linerNotes(listen: unknown = { status: 'found', track: spotifySong('moon1') }) {
+  return {
+    song: { title: 'Harvest Moon', artist: 'Neil Young' },
+    summary: 'Sources agree it celebrates a long marriage.',
+    findings: [
+      { kind: 'artist', text: 'Young said it is a love song for his wife.', sources: [1] },
+      {
+        kind: 'annotation',
+        text: 'Annotators read the moon as love that lasted.',
+        sources: [2, 1],
+      },
+      { kind: 'other', text: 'A critic called it a slow dance.', sources: [3] },
+    ],
+    sources: [
+      {
+        id: 1,
+        title: 'Neil Young on Harvest Moon',
+        domain: 'rollingstone.com',
+        url: redirect + '1',
+      },
+      { id: 2, title: 'genius.com', domain: 'genius.com', url: redirect + '2' },
+      { id: 3, title: 'Harvest Moon review', domain: 'pitchfork.com', url: redirect + '3' },
+    ],
+    unsourced: 1,
+    overflow: 0,
+    searchSuggestions: null,
+    listen,
+  };
+}
+
+// Stands in for Google's Search Suggestions HTML, with a script the sandbox must not run.
+const suggestionsHtml =
+  '<a class="chip" href="https://www.google.com/search?q=harvest+moon">harvest moon</a>' +
+  '<script>document.body.append("script ran")</script>';
+
+function spotifySong(id: string) {
+  return { ...song(id, 'Harvest Moon', 'Neil Young'), url: `https://open.spotify.com/track/${id}` };
+}
+
+const notFoundNotes = {
+  song: null,
+  summary: null,
+  findings: [],
+  sources: [],
+  unsourced: 0,
+  overflow: 0,
+  searchSuggestions: null,
+  listen: null,
+};
+
+async function linerNotesPage(
+  answer: (route: Route) => Promise<void>,
+  service: string | null = 'spotify',
+  answerSession: (route: Route) => Promise<void> = (route) =>
+    route.fulfill({ json: sessionJson(service) }),
+) {
+  const context = await newTestContext();
+  const page = await context.newPage();
+  page.setDefaultTimeout(7000);
+
+  // All API traffic is intercepted, so these tests never reach Gemini or a music service.
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+
+    if (path === '/api/session') {
+      await answerSession(route);
+    } else if (path === '/api/song-meaning') {
+      await answer(route);
+    } else {
+      await route.fulfill({
+        status: 500,
+        json: { code: 'unexpected_test_request', message: path },
+      });
+    }
+  });
+
+  await page.goto(`${origin}/liner-notes`);
+
+  return { page, context };
+}
+
+async function findLinerNotes(page: Page, title = 'Harvest Moon', artist = 'Neil Young') {
+  await page.getByLabel('Song title').fill(title);
+  await page.getByLabel('Artist').fill(artist);
+  await page.getByRole('button', { name: 'Find liner notes' }).click();
+}
+
+test('liner notes group sourced findings and link every point and the song', async () => {
+  const requests: { body: unknown; csrf: string | null }[] = [];
+
+  const { page, context } = await linerNotesPage(async (route) => {
+    requests.push({
+      body: route.request().postDataJSON(),
+      csrf: await route.request().headerValue('x-csrf-token'),
+    });
+
+    await route.fulfill({ json: linerNotes() });
+  });
+
+  try {
+    assert.equal(
+      await page
+        .getByRole('link', { name: 'Liner notes', exact: true })
+        .getAttribute('aria-current'),
+      'page',
+    );
+
+    await findLinerNotes(page, ' Harvest Moon ', 'Neil Young');
+    await page.getByRole('status').filter({ hasText: '3 points from 3 sources.' }).waitFor();
+
+    assert.deepEqual(requests, [
+      { body: { title: 'Harvest Moon', artist: 'Neil Young' }, csrf: 'test-csrf' },
+    ]);
+
+    const result = page.getByRole('article', { name: /Harvest Moon/ });
+    await result.getByText('Sources agree it celebrates a long marriage.').waitFor();
+    await result.getByText("This summary is Gemini's reading of the sources below.").waitFor();
+
+    for (const heading of ["In the artist's words", 'Lyric sites', 'Elsewhere', 'Sources']) {
+      await result.getByRole('heading', { name: heading, level: 3, exact: true }).waitFor();
+    }
+
+    const lyricSites = page.locator('.finding-group', {
+      has: page.getByRole('heading', { name: 'Lyric sites' }),
+    });
+
+    const marks = lyricSites.getByRole('link');
+    assert.deepEqual(await marks.allTextContents(), ['2', '1']);
+    assert.equal(await marks.first().getAttribute('href'), redirect + '2');
+
+    assert.equal(
+      await marks.first().getAttribute('aria-label'),
+      'Source 2: genius.com (opens in a new tab)',
+    );
+
+    const source = page.getByRole('link', { name: 'Harvest Moon review', exact: true });
+    assert.equal(await source.getAttribute('href'), redirect + '3');
+    assert.equal(await source.getAttribute('target'), '_blank');
+    assert.equal(await source.getAttribute('rel'), 'noopener noreferrer');
+    await page.locator('.source-list').getByText('pitchfork.com').waitFor();
+    await result.getByText('1 point left out because no source backed it.').waitFor();
+
+    const listen = page.getByRole('link', { name: 'Listen on Spotify' });
+    assert.equal(await listen.getAttribute('href'), 'https://open.spotify.com/track/moon1');
+  } finally {
+    await context.close();
+  }
+});
+
+test('liner notes say when Gemini could not find the song', async () => {
+  const { page, context } = await linerNotesPage((route) => route.fulfill({ json: notFoundNotes }));
+
+  try {
+    await findLinerNotes(page, 'Not a real song', '');
+
+    await page
+      .getByRole('status')
+      .filter({ hasText: "Couldn't find that song. Check the spelling, or add the artist." })
+      .waitFor();
+
+    assert.equal(await page.getByRole('article').count(), 0);
+  } finally {
+    await context.close();
+  }
+});
+
+test('a failed liner notes search shows why and can be tried again', async () => {
+  let attempts = 0;
+
+  const { page, context } = await linerNotesPage(async (route) => {
+    attempts += 1;
+
+    if (attempts === 1) {
+      await route.fulfill({
+        status: 503,
+        json: {
+          code: 'meaning_busy',
+          message: 'Gemini is busy right now. Try again in a moment.',
+          retryable: true,
+        },
+      });
+
+      return;
+    }
+
+    await route.fulfill({ json: linerNotes() });
+  });
+
+  try {
+    await findLinerNotes(page);
+
+    await page
+      .getByRole('status')
+      .filter({ hasText: 'Gemini is busy right now. Try again in a moment.' })
+      .waitFor();
+
+    await page.getByRole('button', { name: 'Find liner notes' }).click();
+    await page.getByRole('heading', { name: 'What the sources say' }).waitFor();
+    assert.equal(attempts, 2);
+  } finally {
+    await context.close();
+  }
+});
+
+test('liner notes ask a signed-out user to connect first', async () => {
+  let requests = 0;
+
+  const { page, context } = await linerNotesPage(async (route) => {
+    requests += 1;
+    await route.fulfill({ json: notFoundNotes });
+  }, null);
+
+  try {
+    await page.getByText('Connect Spotify or Apple Music first.', { exact: false }).waitFor();
+
+    assert.equal(
+      await page.getByRole('link', { name: 'Connect on the Playlists page' }).getAttribute('href'),
+      '/',
+    );
+
+    assert.equal(await page.getByLabel('Song title').count(), 0);
+    assert.equal(requests, 0);
+  } finally {
+    await context.close();
+  }
+});
+
+test('liner notes show a failed connection check with a retry, not the connect step', async () => {
+  let checks = 0;
+
+  const { page, context } = await linerNotesPage(
+    (route) => route.fulfill({ json: linerNotes() }),
+    'spotify',
+    async (route) => {
+      checks += 1;
+
+      if (checks === 1) {
+        await route.fulfill({
+          status: 503,
+          json: { code: 'backend_unavailable', message: 'The local backend is not running.' },
+        });
+
+        return;
+      }
+
+      await route.fulfill({ json: sessionJson('spotify') });
+    },
+  );
+
+  try {
+    const alert = page.getByRole('alert');
+    await alert.getByText('The local backend is not running.').waitFor();
+    assert.equal(await page.getByText('Connect Spotify or Apple Music first.').count(), 0);
+    await alert.getByRole('button', { name: 'Retry connection check' }).click();
+    await page.getByLabel('Song title').waitFor();
+    assert.equal(await page.getByText('The local backend is not running.').count(), 0);
+    assert.equal(checks, 2);
+  } finally {
+    await context.close();
+  }
+});
+
+test('liner notes show Google Search Suggestions in a frame that cannot run scripts', async () => {
+  const { page, context } = await linerNotesPage((route) =>
+    route.fulfill({ json: { ...linerNotes(), searchSuggestions: suggestionsHtml } }),
+  );
+
+  try {
+    await findLinerNotes(page);
+    const frame = page.getByTitle('Google Search Suggestions');
+    await frame.waitFor();
+
+    assert.equal(
+      await frame.getAttribute('sandbox'),
+      'allow-popups allow-popups-to-escape-sandbox',
+    );
+
+    assert.equal(await frame.getAttribute('srcdoc'), '<base target="_blank">' + suggestionsHtml);
+
+    const suggestions = page.frameLocator('iframe[title="Google Search Suggestions"]');
+    await suggestions.getByRole('link', { name: 'harvest moon' }).waitFor();
+    assert.equal(await suggestions.getByText('script ran').count(), 0);
+  } finally {
+    await context.close();
+  }
+});
+
+test('liner notes without a sourced finding say so once and count what was left out', async () => {
+  const { page, context } = await linerNotesPage((route) =>
+    route.fulfill({
+      json: { ...linerNotes(), summary: null, findings: [], sources: [], unsourced: 2 },
+    }),
+  );
+
+  try {
+    await findLinerNotes(page);
+    await page.getByRole('article', { name: /Harvest Moon/ }).waitFor();
+    assert.equal(await page.getByText("Couldn't find a source that explains").count(), 1);
+    await page.getByText('2 points left out because no source backed them.').waitFor();
+  } finally {
+    await context.close();
+  }
+});
+
+test('liner notes count the sourced points left out past the limit', async () => {
+  const { page, context } = await linerNotesPage((route) =>
+    route.fulfill({ json: { ...linerNotes(), overflow: 2 } }),
+  );
+
+  try {
+    await findLinerNotes(page);
+    await page.getByText('2 more sourced points left out to keep the notes short.').waitFor();
+  } finally {
+    await context.close();
+  }
+});
+
+test('the Listen link says when the service lacks the song or could not check it', async () => {
+  const answers = [
+    linerNotes({ status: 'not_found', track: null }),
+    linerNotes({ status: 'unchecked', track: null }),
+    linerNotes({ status: 'no_artist', track: null }),
+  ];
+
+  const { page, context } = await linerNotesPage(
+    (route) => route.fulfill({ json: answers.shift() }),
+    'apple-music',
+  );
+
+  try {
+    await findLinerNotes(page);
+    await page.getByText('Not on Apple Music.').waitFor();
+    assert.equal(await page.getByRole('link', { name: /Listen on/ }).count(), 0);
+    await page.getByRole('button', { name: 'Find liner notes' }).click();
+    await page.getByText("Couldn't check Apple Music for this song.").waitFor();
+    await page.getByRole('button', { name: 'Find liner notes' }).click();
+    await page.getByText('Add the artist to find it on Apple Music.').waitFor();
+  } finally {
+    await context.close();
+  }
+});
+
+for (const service of ['spotify', null]) {
+  test(`the header fits a narrow phone ${service ? 'connected' : 'signed out'}`, async () => {
+    const { page, context } = await linerNotesPage(async () => {}, service);
+
+    try {
+      await page.getByRole('link', { name: 'Liner notes', exact: true }).waitFor();
+
+      for (const width of [320, 390]) {
+        await page.setViewportSize({ width, height: 700 });
+
+        assert.equal(
+          await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+          true,
+          `the Liner notes page scrolls sideways at ${width}px`,
+        );
+      }
+    } finally {
+      await context.close();
+    }
+  });
+}
+
+test('the header links the playlist builder and liner notes', async () => {
+  const { page, context } = await fixturePage(async () => false);
+
+  try {
+    await page.getByRole('link', { name: 'Liner notes' }).click();
+    await page.getByRole('heading', { name: 'Liner notes', level: 1 }).waitFor();
+    assert.equal(new URL(page.url()).pathname, '/liner-notes');
+    await page.getByRole('link', { name: 'Playlists' }).click();
+    await page.getByText("You're connected to Spotify.", { exact: false }).waitFor();
   } finally {
     await context.close();
   }
