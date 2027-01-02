@@ -1,21 +1,35 @@
 """Spotify and Apple Music catalog replies, validated once where they're read.
 
 Each model lists only the fields the adapters read, with a default for each one a reply may leave
-out, and any other field in a reply is ignored. A reply that doesn't fit, such as an album without
-tracks or an ID that isn't text, raises pydantic's ValidationError; parse_reply() in providers.py
-reports that as provider_error.
+out, and any other field in a reply is ignored. A reply whose own shape doesn't fit, such as an
+album lookup without tracks or an ID that isn't text, raises pydantic's ValidationError;
+parse_reply() in providers.py reports that as provider_error. The albums, songs and tracks a reply
+lists are Items, which parse_items() reads one at a time, so an item that doesn't fit is skipped
+instead of failing the reply.
 """
 
 from __future__ import annotations
 
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, TypedDict, TypeVar
 
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import BaseModel, BeforeValidator, ConfigDict, StringConstraints
 
 from .core import ServiceName
 
 # Catalog IDs and names: the adapters use them as keys, in paths and for matching.
 Text = Annotated[str, StringConstraints(min_length=1)]
+# The albums, songs or tracks a reply lists, unread: parse_items() reads each one on its own.
+Items = list[object]
+Item = TypeVar("Item")
+
+
+def first_item(value: object) -> object:
+    """Keep only a list's first item, so the ones after it, which aren't read, aren't checked."""
+    return value[:1] if isinstance(value, list) else value
+
+
+# A list of which only the first item is read, such as an album's cover images.
+FirstOnly = Annotated[list[Item], BeforeValidator(first_item)]
 
 
 class ProviderTrack(TypedDict):
@@ -66,7 +80,7 @@ class SpotifyArtist(Reply):
 
 
 class SpotifyImage(Reply):
-    """One of a Spotify album's cover images; only the first is used."""
+    """A Spotify album's cover image; only the first is read."""
 
     url: str | None
 
@@ -132,9 +146,12 @@ class SpotifyTrack(SpotifyPlayability):
 
 
 class SpotifyTrackPage(Reply):
-    """A page of an album's tracks; next is the URL of the following page, if there is one."""
+    """A page of an album's tracks; next is the URL of the following page, if there is one.
 
-    items: list[SpotifyTrack] = []
+    items are SpotifyTracks.
+    """
+
+    items: Items = []
     next: str | None = None
 
 
@@ -144,7 +161,7 @@ class SpotifyAlbum(Reply):
     id: Text
     name: Text
     artists: list[SpotifyArtist] = []
-    images: list[SpotifyImage] = []
+    images: FirstOnly[SpotifyImage] = []
     external_urls: SpotifyLinks = SpotifyLinks()
 
     def shape(self) -> ProviderAlbum:
@@ -167,9 +184,9 @@ class SpotifyAlbumWithTracks(SpotifyAlbum):
 
 
 class SpotifyAlbumList(Reply):
-    """The albums in a Spotify search."""
+    """The albums in a Spotify search; items are SpotifyAlbums."""
 
-    items: list[SpotifyAlbum] = []
+    items: Items = []
 
 
 class SpotifyAlbumSearch(Reply):
@@ -179,9 +196,9 @@ class SpotifyAlbumSearch(Reply):
 
 
 class SpotifyTrackList(Reply):
-    """The tracks in a Spotify search."""
+    """The tracks in a Spotify search; items are SpotifyTracks."""
 
-    items: list[SpotifyTrack] = []
+    items: Items = []
 
 
 class SpotifyTrackSearch(Reply):
@@ -262,9 +279,12 @@ class AppleSong(Reply):
 
 
 class AppleTrackPage(Reply):
-    """A page of an album's tracks; next is the path of the following page, if there is one."""
+    """A page of an album's tracks; next is the path of the following page, if there is one.
 
-    data: list[AppleSong] = []
+    data is AppleSongs.
+    """
+
+    data: Items = []
     next: str | None = None
 
 
@@ -283,19 +303,19 @@ class AppleAlbumWithTracks(AppleAlbum):
 class AppleAlbumLookup(Reply):
     """An Apple Music album lookup reply; the album is the first item."""
 
-    data: list[AppleAlbumWithTracks]
+    data: FirstOnly[AppleAlbumWithTracks]
 
 
 class AppleAlbumList(Reply):
-    """The albums in an Apple Music search."""
+    """The albums in an Apple Music search; data is AppleAlbums."""
 
-    data: list[AppleAlbum] = []
+    data: Items = []
 
 
 class AppleSongList(Reply):
-    """The songs in an Apple Music search."""
+    """The songs in an Apple Music search; data is AppleSongs."""
 
-    data: list[AppleSong] = []
+    data: Items = []
 
 
 class AppleSearchResults(Reply):
@@ -320,4 +340,4 @@ class AppleStorefront(Reply):
 class AppleStorefronts(Reply):
     """The reply to Apple Music's storefront request; the user's storefront is the first."""
 
-    data: list[AppleStorefront]
+    data: FirstOnly[AppleStorefront]

@@ -19,14 +19,18 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from pydantic import BaseModel, ValidationError
 
 from .catalog import (
+    AppleAlbum,
     AppleAlbumLookup,
     AppleSearch,
+    AppleSong,
     AppleTrackPage,
     ProviderAlbum,
     ProviderTrack,
+    SpotifyAlbum,
     SpotifyAlbumSearch,
     SpotifyAlbumWithTracks,
     SpotifyPlayability,
+    SpotifyTrack,
     SpotifyTrackPage,
     SpotifyTrackSearch,
 )
@@ -91,9 +95,10 @@ PREFLIGHT_FAILED = (
     "Track checks failed before anything was written. Review your selection and try again."
 )
 
-# A JSON object from Spotify or Apple Music. Catalog replies are read through parse_reply().
+# A JSON object from Spotify or Apple Music. Catalog replies are read through parse_reply() and
+# the items they list through parse_items().
 ProviderJSON = dict[str, Any]
-# The most places a malformed reply's warning names, so one odd reply can't flood the log.
+# The most places a malformed reply's or item's warning names, so one can't flood the log.
 MALFORMED_PLACES_LOGGED = 3
 Result = TypeVar("Result")
 Reply = TypeVar("Reply", bound=BaseModel)
@@ -121,26 +126,60 @@ def album_pages_exceeded() -> Problem:
     return Problem("provider_error", "Album track pagination exceeded the safety limit.", 502)
 
 
+def misfits(error: ValidationError, prefix: tuple[int, ...] = ()) -> str:
+    """Return where a reply didn't fit and pydantic's error type for each place, never its values.
+
+    Up to MALFORMED_PLACES_LOGGED places are named, such as tracks (missing) or
+    attributes.name (string_type), and the rest are counted. prefix goes before each place, such
+    as an item's position in its list.
+    """
+    details = error.errors(include_url=False, include_input=False)
+    places = []
+    for detail in details[:MALFORMED_PLACES_LOGGED]:
+        place = ".".join(str(part) for part in (*prefix, *detail["loc"])) or "reply"
+        places.append(f"{place} ({detail['type']})")
+    if len(details) > MALFORMED_PLACES_LOGGED:
+        places.append(f"{len(details) - MALFORMED_PLACES_LOGGED} more")
+    return ", ".join(places)
+
+
 def parse_reply(model: type[Reply], reply: object, what: str) -> Reply:
     """Return a catalog reply read as model, or raise provider_error if it doesn't fit.
 
     what names the reply in the log, such as "spotify album search". The warning gives where
-    the reply didn't fit and why, such as tracks.items.0.name (missing), never its values.
+    the reply didn't fit and why (see misfits()), never its values.
     """
     try:
         return model.model_validate(reply)
     except ValidationError as error:
-        details = error.errors(include_url=False, include_input=False)
-        places = []
-        for detail in details[:MALFORMED_PLACES_LOGGED]:
-            place = ".".join(str(part) for part in detail["loc"]) or "reply"
-            places.append(f"{place} ({detail['type']})")
-        if len(details) > MALFORMED_PLACES_LOGGED:
-            places.append(f"{len(details) - MALFORMED_PLACES_LOGGED} more")
-        logger.warning("Malformed %s reply at %s", what, ", ".join(places))
+        logger.warning("Malformed %s reply at %s", what, misfits(error))
         # Not chained: the validation error's message quotes the reply's values, which are
         # catalog content, so a traceback that showed it would put them in the log.
         raise invalid_response() from None
+
+
+def parse_items(model: type[Reply], items: list[object], what: str) -> list[Reply]:
+    """Return the items a reply lists that fit model, skipping the rest, such as a null item.
+
+    An item that doesn't fit leaves out only itself, as an unplayable one does, instead of
+    failing the whole reply. One warning counts the skipped items and says where the first
+    didn't fit, such as 1.name (string_type) for the second item, never their values.
+    """
+    parsed: list[Reply] = []
+    skipped = 0
+    first_misfits = ""
+    for position, item in enumerate(items):
+        try:
+            parsed.append(model.model_validate(item))
+        except ValidationError as error:
+            if not skipped:
+                first_misfits = misfits(error, (position,))
+            skipped += 1
+    if skipped:
+        logger.warning(
+            "Skipped %d malformed items in %s reply, the first at %s", skipped, what, first_misfits
+        )
+    return parsed
 
 
 async def finish_even_if_cancelled(work: Coroutine[Any, Any, Result]) -> Result:
@@ -460,16 +499,18 @@ class Providers:
                 "/search",
                 params={"q": q, "type": "album", "limit": 10, "offset": offset},
             )
-            albums = parse_reply(SpotifyAlbumSearch, result, "spotify album search").albums
-            return [album.shape() for album in albums.items]
+            found = parse_reply(SpotifyAlbumSearch, result, "spotify album search").albums
+            albums = parse_items(SpotifyAlbum, found.items, "spotify album search")
+            return [album.shape() for album in albums]
         result = await self.request(
             session,
             "GET",
             "/v1/catalog/" + session["data"]["storefront"] + "/search",
             params={"term": q, "types": "albums", "limit": 10, "offset": offset},
         )
-        found = parse_reply(AppleSearch, result, "apple-music album search").results
-        return [album.shape() for album in found.albums.data]
+        results = parse_reply(AppleSearch, result, "apple-music album search").results
+        apple_albums = parse_items(AppleAlbum, results.albums.data, "apple-music album search")
+        return [album.shape() for album in apple_albums]
 
     async def search_tracks(
         self,
@@ -496,8 +537,9 @@ class Providers:
                 params={"q": q, "type": "track", "limit": limit},
                 timeout=timeout,
             )
-            tracks = parse_reply(SpotifyTrackSearch, result, "spotify song search").tracks
-            return [track.shape() for track in tracks.items if track.playable()]
+            found = parse_reply(SpotifyTrackSearch, result, "spotify song search").tracks
+            tracks = parse_items(SpotifyTrack, found.items, "spotify song search")
+            return [track.shape() for track in tracks if track.playable()]
         result = await self.request(
             session,
             "GET",
@@ -505,8 +547,9 @@ class Providers:
             params={"term": q, "types": "songs", "limit": limit},
             timeout=timeout,
         )
-        found = parse_reply(AppleSearch, result, "apple-music song search").results
-        return [song.shape() for song in found.songs.data if song.playable()]
+        results = parse_reply(AppleSearch, result, "apple-music song search").results
+        songs = parse_items(AppleSong, results.songs.data, "apple-music song search")
+        return [song.shape() for song in songs if song.playable()]
 
     async def find_track(
         self, session: Session, artist: str, title: str, timeout: float
@@ -551,7 +594,7 @@ class Providers:
         # without is_playable, such as one whose next URL dropped the market, verifies nothing.
         verified: list[str] = []
         for _ in range(ALBUM_PAGE_LIMIT):
-            for track in page.items:
+            for track in parse_items(SpotifyTrack, page.items, "spotify album tracks"):
                 if track.playable():
                     album["tracks"].append(track.shape())
                     if track.is_playable is True:
@@ -579,7 +622,8 @@ class Providers:
         # APPLE_SONG_BATCH tracks per request, so a playlist of a few hundred costs one or two
         # requests anyway.
         for _ in range(ALBUM_PAGE_LIMIT):
-            album["tracks"].extend(song.shape() for song in page.data if song.playable())
+            songs = parse_items(AppleSong, page.data, "apple-music album tracks")
+            album["tracks"].extend(song.shape() for song in songs if song.playable())
             if not page.next:
                 return album
             result = await self.request(session, "GET", page.next)
