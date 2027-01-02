@@ -1,7 +1,6 @@
 'use client';
-import { useState } from 'react';
 import { SearchPanel } from '@/components/search/SearchPanel';
-import { useCatalogSearch } from '@/hooks/useCatalogSearch';
+import { catalogSearch, useCatalogSearch } from '@/hooks/useCatalogSearch';
 import { api } from '@/lib/api';
 import type { ProviderAlbum } from '@/types';
 
@@ -12,15 +11,8 @@ function suggestionMessage(count: number): string {
   return `${matches} from your photo. Choose one or search.`;
 }
 
-async function findAlbums(query: string, signal: AbortSignal): Promise<ProviderAlbum[]> {
-  // Mirrors AlbumSearchResult in backend/app/main.py.
-  const result = await api<{ albums: ProviderAlbum[] }>(
-    `/albums/search?q=${encodeURIComponent(query)}`,
-    { signal },
-  );
-
-  return result.albums;
-}
+// Mirrors AlbumSearchResult in backend/app/main.py.
+const findAlbums = catalogSearch<ProviderAlbum>('/albums/search', 'albums');
 
 function describeAlbums(count: number): string {
   return count
@@ -47,21 +39,13 @@ export function MatchSearch({
     initialMessage: suggestionMessage(suggestions.length),
   });
 
-  const [choosingId, setChoosingId] = useState<string | null>(null);
-
-  function changeQuery(value: string) {
-    setChoosingId(null);
-    search.searchAfterTyping(value);
-  }
-
   async function choose(album: ProviderAlbum) {
-    setChoosingId(album.id);
-
-    const selected = await search.run(`Loading tracks for ${album.title}…`, (signal) =>
-      api<ProviderAlbum>(`/albums/${encodeURIComponent(album.id)}`, { signal }),
+    const selected = await search.run(
+      `Loading tracks for ${album.title}…`,
+      (signal) => api<ProviderAlbum>(`/albums/${encodeURIComponent(album.id)}`, { signal }),
+      album.id,
     );
 
-    setChoosingId(null);
     if (selected) onChoose(selected);
   }
 
@@ -73,8 +57,8 @@ export function MatchSearch({
       placeholder="Search your music service"
       maxLength={200}
       search={search}
-      onQueryChange={changeQuery}
-      choosingId={choosingId}
+      onQueryChange={search.searchAfterTyping}
+      loadingLabel="Loading tracks…"
       onChoose={(album) => void choose(album)}
       onClose={onClose}
     />

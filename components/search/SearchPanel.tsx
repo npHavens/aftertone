@@ -4,7 +4,7 @@ import type { CatalogSearch } from '@/hooks/useCatalogSearch';
 type CatalogItem = { id: string; title: string; artist: string };
 
 // The markup album and song search share. Escape or Close search cancels the request in flight
-// before the owner closes the panel and moves focus back.
+// itself, so the panel is usable again even if its owner keeps it mounted.
 export function SearchPanel<Result extends CatalogItem>({
   id,
   heading,
@@ -13,7 +13,7 @@ export function SearchPanel<Result extends CatalogItem>({
   maxLength,
   search,
   onQueryChange,
-  choosingId = null,
+  loadingLabel = 'Loading…',
   onChoose,
   onClose,
 }: {
@@ -24,12 +24,12 @@ export function SearchPanel<Result extends CatalogItem>({
   maxLength: number;
   search: CatalogSearch<Result>;
   onQueryChange: (value: string) => void;
-  // A result whose details are loading before it is chosen.
-  choosingId?: string | null;
+  // The Search button's label while a chosen result's details load.
+  loadingLabel?: string;
   onChoose: (result: Result) => void;
   onClose: () => void;
 }) {
-  const { query, results, message, busy } = search;
+  const { query, results, message, busy, loadingId } = search;
 
   function close() {
     search.cancel();
@@ -73,7 +73,7 @@ export function SearchPanel<Result extends CatalogItem>({
           />
         </label>
         <button className="button small" disabled={busy || !query.trim()}>
-          {choosingId ? 'Loading tracks…' : busy ? 'Searching…' : 'Search'}
+          {loadingId ? loadingLabel : busy ? 'Searching…' : 'Search'}
         </button>
       </form>
       <p id={`${id}-status`} role="status">
@@ -92,7 +92,7 @@ export function SearchPanel<Result extends CatalogItem>({
               aria-label={`Choose ${result.title} by ${result.artist}`}
               onClick={() => onChoose(result)}
             >
-              {choosingId === result.id ? 'Loading…' : 'Choose'}
+              {loadingId === result.id ? 'Loading…' : 'Choose'}
             </button>
           </li>
         ))}

@@ -1,18 +1,10 @@
 'use client';
 import { SearchPanel } from '@/components/search/SearchPanel';
-import { useCatalogSearch } from '@/hooks/useCatalogSearch';
-import { api } from '@/lib/api';
+import { catalogSearch, useCatalogSearch } from '@/hooks/useCatalogSearch';
 import type { ProviderTrack } from '@/types';
 
-async function findTracks(query: string, signal: AbortSignal): Promise<ProviderTrack[]> {
-  // Mirrors TrackSearchResult in backend/app/main.py.
-  const result = await api<{ tracks: ProviderTrack[] }>(
-    `/tracks/search?q=${encodeURIComponent(query)}`,
-    { signal },
-  );
-
-  return result.tracks;
-}
+// Mirrors TrackSearchResult in backend/app/main.py.
+const findTracks = catalogSearch<ProviderTrack>('/tracks/search', 'tracks');
 
 function describeTracks(count: number): string {
   return count
