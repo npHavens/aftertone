@@ -1,0 +1,87 @@
+name: Deploy
+
+# Builds main's images, pushes them and points the two existing Cloud Run services at them.
+# It runs only when someone starts it, and does nothing until the two repository variables below
+# exist. deploy/README.md says how to create them and the services. It changes only the images:
+# settings, secrets and access stay as the runbook's commands left them.
+on:
+  workflow_dispatch:
+    inputs:
+      nobody_is_publishing:
+        description: >-
+          Nobody is creating a playlist right now. Replacing the backend signs everyone out and
+          erases its publish records, so publishing again afterwards could make a duplicate.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  PROJECT: nhs-aftertone
+  REGION: us-central1
+  REGISTRY: us-central1-docker.pkg.dev/nhs-aftertone/aftertone
+
+jobs:
+  ready:
+    name: Check that deploys are set up
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Stop unless nobody is publishing
+        if: ${{ !inputs.nobody_is_publishing }}
+        run: |
+          echo "::error::Nothing was deployed. Run it again and tick the box once nobody is creating a playlist."
+          exit 1
+      - name: Explain why this can't deploy
+        if: >-
+          github.ref != 'refs/heads/main' ||
+          vars.GCP_WORKLOAD_IDENTITY_PROVIDER == '' ||
+          vars.GCP_DEPLOY_SERVICE_ACCOUNT == ''
+        run: |
+          echo "::error::Nothing was deployed. Run this from main, after setting the repository variables GCP_WORKLOAD_IDENTITY_PROVIDER and GCP_DEPLOY_SERVICE_ACCOUNT. See 'Deploys from GitHub' in deploy/README.md."
+          exit 1
+
+  deploy:
+    name: Build, push and deploy
+    needs: ready
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # Lets this job ask GitHub for the token that Google exchanges for short-lived access.
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --tag "$REGISTRY/gateway:$GITHUB_SHA" .
+      - run: docker build --tag "$REGISTRY/backend:$GITHUB_SHA" backend
+      - run: deploy/smoke-test.sh "$REGISTRY/gateway:$GITHUB_SHA" "$REGISTRY/backend:$GITHUB_SHA"
+      # After the build, so nothing the build runs can use the credentials.
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      - run: gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+      - run: docker push "$REGISTRY/gateway:$GITHUB_SHA"
+      - run: docker push "$REGISTRY/backend:$GITHUB_SHA"
+      # The backend first, because a new gateway may call routes only the new backend has.
+      # Traffic goes to the latest revision explicitly, because a rollback pins it to an older one.
+      - name: Deploy the backend
+        run: >-
+          gcloud run services update aftertone-backend --project="$PROJECT" --region="$REGION"
+          --image="$REGISTRY/backend:$GITHUB_SHA" &&
+          gcloud run services update-traffic aftertone-backend --project="$PROJECT"
+          --region="$REGION" --to-latest
+      - name: Deploy the gateway
+        run: >-
+          gcloud run services update aftertone-gateway --project="$PROJECT" --region="$REGION"
+          --image="$REGISTRY/gateway:$GITHUB_SHA" &&
+          gcloud run services update-traffic aftertone-gateway --project="$PROJECT"
+          --region="$REGION" --to-latest

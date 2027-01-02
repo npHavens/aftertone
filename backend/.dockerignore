@@ -1,0 +1,16 @@
+# The backend build sees only what is listed here, so a new local file stays out by default.
+*
+!app
+!pyproject.toml
+!uv.lock
+
+# Never these, even inside a listed folder.
+**/.env*
+**/*.p8
+**/*.pem
+**/*.key
+**/*credentials*.json
+**/*-key.json
+**/*.sqlite*
+**/__pycache__
+**/.DS_Store

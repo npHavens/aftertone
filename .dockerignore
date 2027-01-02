@@ -1,0 +1,23 @@
+# The gateway build sees only what is listed here, so a new local file stays out by default.
+*
+!app
+!components
+!hooks
+!lib
+!public
+!types
+!next.config.ts
+!package.json
+!package-lock.json
+!postcss.config.mjs
+!tsconfig.json
+
+# Never these, even inside a listed folder.
+**/.env*
+**/*.p8
+**/*.pem
+**/*.key
+**/*credentials*.json
+**/*-key.json
+**/*.sqlite*
+**/.DS_Store
