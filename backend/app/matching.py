@@ -5,8 +5,8 @@ import unicodedata
 from typing import Literal
 
 # Where one artist's name ends and the next begins in a catalog credit. Spotify tracks list
-# artists joined with ", " (see Providers.track_shape), and Apple Music credits collaborations as
-# "A & B" or "A feat. B".
+# artists joined with ", " (see spotify_artists in catalog.py), and Apple Music credits
+# collaborations as "A & B" or "A feat. B".
 ARTIST_SEPARATOR = re.compile(r"\s*,\s*|\s+&\s+|\s+(?:feat\.?|ft\.?|featuring)\s+", re.IGNORECASE)
 # A proposed credit is split only before a featured artist. Its "," and "&" usually belong to one
 # name, such as "Earth, Wind & Fire", whose parts must not match other artists.

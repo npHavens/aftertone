@@ -16,16 +16,18 @@ import anyio
 import httpx
 import jwt
 from cryptography.hazmat.primitives.asymmetric import ec
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from .catalog import (
     AppleAlbum,
     AppleAlbumLookup,
+    ApplePlayability,
     AppleSearch,
     AppleSong,
     AppleTrackPage,
     ProviderAlbum,
     ProviderTrack,
+    Reply,
     SpotifyAlbum,
     SpotifyAlbumSearch,
     SpotifyAlbumWithTracks,
@@ -101,7 +103,10 @@ ProviderJSON = dict[str, Any]
 # The most places a malformed reply's or item's warning names, so one can't flood the log.
 MALFORMED_PLACES_LOGGED = 3
 Result = TypeVar("Result")
-Reply = TypeVar("Reply", bound=BaseModel)
+# The catalog model a reply, or an item it lists, is read as.
+Model = TypeVar("Model", bound=Reply)
+# A page of an album's tracks, from either service.
+TrackPage = TypeVar("TrackPage", SpotifyTrackPage, AppleTrackPage)
 
 
 class SignedToken(TypedDict):
@@ -143,7 +148,7 @@ def misfits(error: ValidationError, prefix: tuple[int, ...] = ()) -> str:
     return ", ".join(places)
 
 
-def parse_reply(model: type[Reply], reply: object, what: str) -> Reply:
+def parse_reply(model: type[Model], reply: object, what: str) -> Model:
     """Return a catalog reply read as model, or raise provider_error if it doesn't fit.
 
     what names the reply in the log, such as "spotify album search". The warning gives where
@@ -158,14 +163,14 @@ def parse_reply(model: type[Reply], reply: object, what: str) -> Reply:
         raise invalid_response() from None
 
 
-def parse_items(model: type[Reply], items: list[object], what: str) -> list[Reply]:
+def parse_items(model: type[Model], items: list[object], what: str) -> list[Model]:
     """Return the items a reply lists that fit model, skipping the rest, such as a null item.
 
     An item that doesn't fit leaves out only itself, as an unplayable one does, instead of
     failing the whole reply. One warning counts the skipped items and says where the first
     didn't fit, such as 1.name (string_type) for the second item, never their values.
     """
-    parsed: list[Reply] = []
+    parsed: list[Model] = []
     skipped = 0
     first_misfits = ""
     for position, item in enumerate(items):
@@ -578,10 +583,10 @@ class Providers:
         if not re.fullmatch(r"[A-Za-z0-9.\-]+", album_id):
             raise Problem("invalid_id", "Invalid catalog album ID.")
         if session["data"]["service"] == "spotify":
-            return await self.spotify_album(session, album_id)
-        return await self.apple_album(session, album_id)
+            return await self._spotify_album(session, album_id)
+        return await self._apple_album(session, album_id)
 
-    async def spotify_album(self, session: Session, album_id: str) -> ProviderAlbum:
+    async def _spotify_album(self, session: Session, album_id: str) -> ProviderAlbum:
         """Return a Spotify album with the tracks it says this user can play."""
         # The user's market adds is_playable, matching what preflight checks.
         result = await self.request(
@@ -589,24 +594,20 @@ class Providers:
         )
         item = parse_reply(SpotifyAlbumWithTracks, result, "spotify album")
         album = item.shape()
-        page = item.tracks
         # Tracks Spotify said are playable in the user's market, as preflight would. A page
         # without is_playable, such as one whose next URL dropped the market, verifies nothing.
+        # They're recorded only once every page has been read.
         verified: list[str] = []
-        for _ in range(ALBUM_PAGE_LIMIT):
+        for page in await self._track_pages(session, item.tracks, "spotify album tracks"):
             for track in parse_items(SpotifyTrack, page.items, "spotify album tracks"):
                 if track.playable():
                     album["tracks"].append(track.shape())
                     if track.is_playable is True:
                         verified.append(track.id)
-            if not page.next:
-                self.verified.remember(session["id"], verified)
-                return album
-            result = await self.request(session, "GET", page.next)
-            page = parse_reply(SpotifyTrackPage, result, "spotify album tracks")
-        raise album_pages_exceeded()
+        self.verified.remember(session["id"], verified)
+        return album
 
-    async def apple_album(self, session: Session, album_id: str) -> ProviderAlbum:
+    async def _apple_album(self, session: Session, album_id: str) -> ProviderAlbum:
         """Return an Apple Music album with its playable songs."""
         result = await self.request(
             session,
@@ -617,18 +618,29 @@ class Providers:
             raise Problem("catalog_miss", "Album unavailable in your storefront.", 404)
         item = parse_reply(AppleAlbumLookup, result, "apple-music album").data[0]
         album = item.shape()
-        page = item.relationships.tracks
         # Apple Music tracks are never recorded as verified: its preflight checks
         # APPLE_SONG_BATCH tracks per request, so a playlist of a few hundred costs one or two
         # requests anyway.
-        for _ in range(ALBUM_PAGE_LIMIT):
+        tracks = item.relationships.tracks
+        for page in await self._track_pages(session, tracks, "apple-music album tracks"):
             songs = parse_items(AppleSong, page.data, "apple-music album tracks")
             album["tracks"].extend(song.shape() for song in songs if song.playable())
-            if not page.next:
-                return album
+        return album
+
+    async def _track_pages(self, session: Session, page: TrackPage, what: str) -> list[TrackPage]:
+        """Return an album's track pages: page, the first, then each one a next leads to.
+
+        Stops with provider_error after ALBUM_PAGE_LIMIT pages, or at a page whose reply doesn't
+        fit, so a caller sees every page or none.
+        """
+        pages = [page]
+        while page.next:
+            if len(pages) == ALBUM_PAGE_LIMIT:
+                raise album_pages_exceeded()
             result = await self.request(session, "GET", page.next)
-            page = parse_reply(AppleTrackPage, result, "apple-music album tracks")
-        raise album_pages_exceeded()
+            page = parse_reply(type(page), result, what)
+            pages.append(page)
+        return pages
 
     async def validate_spotify_tracks(self, session: Session, ids: list[str]) -> None:
         """Check that every Spotify track is still available, raising the earliest failure."""
@@ -687,16 +699,15 @@ class Providers:
         for start in range(0, len(ids), APPLE_SONG_BATCH):
             batch = ids[start : start + APPLE_SONG_BATCH]
             result = await self.request(session, "GET", path, params={"ids": ",".join(batch)})
-            # A reply that isn't shaped as expected confirms nothing, so its tracks fail the check.
-            songs = [song for song in result.get("data") or [] if isinstance(song, dict)]
-            found = {song.get("id"): song for song in songs}
+            # A reply, or a song, that isn't shaped as expected confirms nothing, so its tracks
+            # fail the check instead of failing the publish as provider_error.
+            data = result.get("data")
+            listed = data if isinstance(data, list) else []
+            songs = parse_items(ApplePlayability, listed, "apple-music song lookup")
+            found = {song.id: song for song in songs}
             for track_id in batch:
                 song = found.get(track_id)
-                if (
-                    not song
-                    or song.get("type") != "songs"
-                    or not (song.get("attributes") or {}).get("playParams")
-                ):
+                if song is None or not song.playable():
                     raise unavailable_track()
 
     def fail_preflight(self, op: Operation, *, code: str, message: str) -> Operation:

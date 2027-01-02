@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, TypedDict, TypeVar
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, StringConstraints
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints
 
 from .core import ServiceName
 
@@ -30,6 +30,12 @@ def first_item(value: object) -> object:
 
 # A list of which only the first item is read, such as an album's cover images.
 FirstOnly = Annotated[list[Item], BeforeValidator(first_item)]
+# The same, for a reply that must have that first item, such as an album lookup.
+FirstRequired = Annotated[FirstOnly[Item], Field(min_length=1)]
+# Where the next page of an album's tracks is. Providers.request() sends a Spotify URL as it is
+# and puts an Apple Music path after the API's host, so anything else would call the wrong URL.
+SpotifyNext = Annotated[str, StringConstraints(pattern=r"^https://api\.spotify\.com/")]
+AppleNext = Annotated[str, StringConstraints(pattern=r"^/v1/")]
 
 
 class ProviderTrack(TypedDict):
@@ -82,7 +88,7 @@ class SpotifyArtist(Reply):
 class SpotifyImage(Reply):
     """A Spotify album's cover image; only the first is read."""
 
-    url: str | None
+    url: str | None = None
 
 
 class SpotifyLinks(Reply):
@@ -145,14 +151,16 @@ class SpotifyTrack(SpotifyPlayability):
         }
 
 
-class SpotifyTrackPage(Reply):
-    """A page of an album's tracks; next is the URL of the following page, if there is one.
-
-    items are SpotifyTracks.
-    """
+class SpotifyItems(Reply):
+    """The albums or tracks a Spotify reply lists, such as a search's results."""
 
     items: Items = []
-    next: str | None = None
+
+
+class SpotifyTrackPage(SpotifyItems):
+    """A page of an album's SpotifyTracks; next is the following page's URL, if there is one."""
+
+    next: SpotifyNext | None = None
 
 
 class SpotifyAlbum(Reply):
@@ -183,28 +191,16 @@ class SpotifyAlbumWithTracks(SpotifyAlbum):
     tracks: SpotifyTrackPage
 
 
-class SpotifyAlbumList(Reply):
-    """The albums in a Spotify search; items are SpotifyAlbums."""
-
-    items: Items = []
-
-
 class SpotifyAlbumSearch(Reply):
-    """A Spotify album search reply."""
+    """A Spotify album search reply; albums lists SpotifyAlbums."""
 
-    albums: SpotifyAlbumList = SpotifyAlbumList()
-
-
-class SpotifyTrackList(Reply):
-    """The tracks in a Spotify search; items are SpotifyTracks."""
-
-    items: Items = []
+    albums: SpotifyItems = SpotifyItems()
 
 
 class SpotifyTrackSearch(Reply):
-    """A Spotify song search reply."""
+    """A Spotify song search reply; tracks lists SpotifyTracks."""
 
-    tracks: SpotifyTrackList = SpotifyTrackList()
+    tracks: SpotifyItems = SpotifyItems()
 
 
 # Apple Music
@@ -245,27 +241,38 @@ class AppleAlbum(Reply):
         }
 
 
-class AppleSongAttributes(Reply):
-    """The attributes of an Apple Music song; playParams is present when it can be played."""
+class ApplePlayAttributes(Reply):
+    """The attribute that says whether an Apple Music song can be played: playParams is present."""
 
-    name: Text
-    artistName: str = ""
-    durationInMillis: int | None = None
-    url: str | None = None
     playParams: dict[str, Any] | None = None
 
 
-class AppleSong(Reply):
-    """An item in an Apple Music song search or an album's track list."""
+class ApplePlayability(Reply):
+    """What an Apple Music song says about whether it can be played, as preflight checks it."""
 
     id: Text
     type: str | None = None
-    attributes: AppleSongAttributes
+    attributes: ApplePlayAttributes
 
     def playable(self) -> bool:
         """Return whether preflight would accept this item, so it can be offered."""
         # Album track lists can include music videos, which are not playlist songs.
         return self.type == "songs" and bool(self.attributes.playParams)
+
+
+class AppleSongAttributes(ApplePlayAttributes):
+    """The attributes of an Apple Music song that the app shows."""
+
+    name: Text
+    artistName: str = ""
+    durationInMillis: int | None = None
+    url: str | None = None
+
+
+class AppleSong(ApplePlayability):
+    """An item in an Apple Music song search or an album's track list."""
+
+    attributes: AppleSongAttributes
 
     def shape(self) -> ProviderTrack:
         """Return the song as the API returns it."""
@@ -278,14 +285,16 @@ class AppleSong(Reply):
         }
 
 
-class AppleTrackPage(Reply):
-    """A page of an album's tracks; next is the path of the following page, if there is one.
-
-    data is AppleSongs.
-    """
+class AppleData(Reply):
+    """The albums or songs an Apple Music reply lists, such as a search's results."""
 
     data: Items = []
-    next: str | None = None
+
+
+class AppleTrackPage(AppleData):
+    """A page of an album's AppleSongs; next is the following page's path, if there is one."""
+
+    next: AppleNext | None = None
 
 
 class AppleAlbumRelationships(Reply):
@@ -303,26 +312,14 @@ class AppleAlbumWithTracks(AppleAlbum):
 class AppleAlbumLookup(Reply):
     """An Apple Music album lookup reply; the album is the first item."""
 
-    data: FirstOnly[AppleAlbumWithTracks]
-
-
-class AppleAlbumList(Reply):
-    """The albums in an Apple Music search; data is AppleAlbums."""
-
-    data: Items = []
-
-
-class AppleSongList(Reply):
-    """The songs in an Apple Music search; data is AppleSongs."""
-
-    data: Items = []
+    data: FirstRequired[AppleAlbumWithTracks]
 
 
 class AppleSearchResults(Reply):
-    """The results of an Apple Music search, by type."""
+    """The results of an Apple Music search, by type: AppleAlbums and AppleSongs."""
 
-    albums: AppleAlbumList = AppleAlbumList()
-    songs: AppleSongList = AppleSongList()
+    albums: AppleData = AppleData()
+    songs: AppleData = AppleData()
 
 
 class AppleSearch(Reply):
@@ -340,4 +337,4 @@ class AppleStorefront(Reply):
 class AppleStorefronts(Reply):
     """The reply to Apple Music's storefront request; the user's storefront is the first."""
 
-    data: FirstOnly[AppleStorefront]
+    data: FirstRequired[AppleStorefront]

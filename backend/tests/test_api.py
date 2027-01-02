@@ -1090,6 +1090,12 @@ def test_apple_music_checks_tracks_up_to_300_at_a_time(setup, count, batches):
         {"other_type": {"track150"}},
         {"failure": httpx.Response(200, json={"data": None})},
         {"failure": httpx.Response(200, json={"data": [None]})},
+        {"failure": httpx.Response(200, json={"data": "none"})},
+        {
+            "failure": httpx.Response(
+                200, json={"data": [{"type": "songs", "attributes": {"playParams": {"id": "x"}}}]}
+            )
+        },
     ],
     ids=[
         "left out of the reply",
@@ -1098,6 +1104,8 @@ def test_apple_music_checks_tracks_up_to_300_at_a_time(setup, count, batches):
         "not a song",
         "data is null",
         "an entry is null",
+        "data is not a list",
+        "an entry without an ID",
     ],
 )
 def test_an_unavailable_apple_track_fails_the_publish_before_any_write(setup, catalog):
@@ -3028,6 +3036,75 @@ def test_a_list_whose_items_all_dont_fit_is_empty_not_an_error(
     assert "the first at 0 (model_type)" in caplog.text
 
 
+SECOND_PAGE = {
+    "spotify": "https://api.spotify.com/v1/albums/album1/tracks?offset=1",
+    "apple-music": "/v1/catalog/us/albums/album1/tracks?offset=1",
+}
+
+
+@pytest.mark.parametrize(
+    "service, first_page, second_page, warning",
+    [
+        (
+            "spotify",
+            {
+                **spotify_album("album1"),
+                "tracks": {"items": [SPOTIFY_TRACK], "next": SECOND_PAGE["spotify"]},
+            },
+            {"items": 7},
+            "Malformed spotify album tracks reply at items (list_type)",
+        ),
+        (
+            "apple-music",
+            {
+                "data": [
+                    apple_album_item("album1")
+                    | {
+                        "relationships": {
+                            "tracks": {
+                                "data": [apple_song("song1")],
+                                "next": SECOND_PAGE["apple-music"],
+                            }
+                        }
+                    }
+                ]
+            },
+            {"data": "none"},
+            "Malformed apple-music album tracks reply at data (list_type)",
+        ),
+    ],
+    ids=["spotify", "apple-music"],
+)
+def test_a_malformed_second_track_page_fails_the_album_and_verifies_nothing(
+    setup, caplog, service, first_page, second_page, warning
+):
+    app, client = setup
+    connect_service(app, client, service)
+    pages = []
+
+    def upstream(request):
+        pages.append(request.url.path)
+        return httpx.Response(200, json=first_page if len(pages) == 1 else second_page)
+
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    response = client.get("/api/albums/album1")
+    assert response.status_code == 502
+    assert response.json()["code"] == "provider_error"
+    assert len(pages) == 2
+    assert warning in caplog.text
+    assert app.state.providers.verified.expiries == {}
+
+
+def test_an_album_whose_cover_image_has_no_url_opens_without_artwork(setup):
+    app, client = setup
+    album = {**spotify_album("album1", with_tracks=True), "images": [{"height": 640}]}
+    connect_catalog(app, client, "spotify", album)
+    response = client.get("/api/albums/album1")
+    assert response.status_code == 200
+    assert response.json()["artworkUrl"] is None
+    assert [track["id"] for track in response.json()["tracks"]] == ["track1"]
+
+
 def test_only_an_albums_first_cover_image_is_checked(setup, caplog):
     app, client = setup
     album = {**spotify_album("album1"), "images": [{"url": "https://img/1"}, {"url": 5}, None]}
@@ -3045,6 +3122,20 @@ def test_only_an_albums_first_cover_image_is_checked(setup, caplog):
         ("spotify", "/api/albums/album1", {"id": "album1", "tracks": {"items": []}}),
         ("spotify", "/api/albums/album1", {"id": "album1", "name": "N", "tracks": {"items": 7}}),
         ("spotify", "/api/albums/album1", {"id": "album1", "name": "N", "tracks": {"next": 7}}),
+        ("spotify", "/api/albums/album1", {"id": "album1", "name": "N", "tracks": {"next": "abc"}}),
+        (
+            "apple-music",
+            "/api/albums/album1",
+            {
+                "data": [
+                    {
+                        "id": "album1",
+                        "attributes": {"name": "Nevermind"},
+                        "relationships": {"tracks": {"data": [], "next": "abc"}},
+                    }
+                ]
+            },
+        ),
         ("apple-music", "/api/albums/album1", {"data": [{"id": "album1"}]}),
         ("apple-music", "/api/albums/album1", {"data": {"id": "album1"}}),
         (
@@ -3083,6 +3174,8 @@ def test_only_an_albums_first_cover_image_is_checked(setup, caplog):
         "album-without-name",
         "album-tracks-not-a-list",
         "album-next-page-not-a-url",
+        "album-next-page-not-a-spotify-url",
+        "apple-album-next-page-not-a-path",
         "apple-album-without-relationships",
         "apple-album-data-not-a-list",
         "apple-album-tracks-not-a-list",
