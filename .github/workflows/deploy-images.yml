@@ -1,0 +1,57 @@
+name: Deploy images
+
+# Proves both images build from a clean checkout and work together. It pushes nothing and uses
+# no secrets or cloud access; deploy.yml does the deploying.
+on:
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - backend/Dockerfile
+      - backend/.dockerignore
+      - deploy/**
+      - package.json
+      - package-lock.json
+      - backend/pyproject.toml
+      - backend/uv.lock
+      - .github/workflows/deploy-images.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-images-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  images:
+    name: Build and smoke-test the images
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Files a developer's checkout has and the images must not. The next step looks for them.
+      - name: Plant decoy private files
+        run: |
+          mkdir -p .claude backend/.local
+          touch .env.local app/.env lib/decoy.p8 .claude/decoy.json
+          touch backend/.env backend/app/.env backend/app/decoy.p8 backend/.local/decoy.sqlite3
+      - name: Check that the builds can't see them
+        run: |
+          docker build --target build --tag gateway-build .
+          docker build --tag aftertone-backend backend
+          private_files() {
+            docker run --rm --entrypoint find "$1" "$2" \
+              -name node_modules -prune -o -name .venv -prune -o \
+              \( -name '.env*' -o -name 'decoy*' -o -name .claude -o -name .local \) -print
+          }
+          found=$(private_files gateway-build /app && private_files aftertone-backend /srv)
+          if [ -n "$found" ]; then
+            echo "::error::Private files reached an image: $found"
+            exit 1
+          fi
+      - run: docker build --tag aftertone-gateway .
+      - run: deploy/smoke-test.sh aftertone-gateway aftertone-backend
