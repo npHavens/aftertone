@@ -2888,6 +2888,24 @@ def connect_catalog(app, client, service, body):
                 }
             },
         ),
+        (
+            "apple-music",
+            "/api/tracks/search?q=teen+spirit",
+            {"results": {"songs": {"data": [{"id": "song1", "type": "songs"}]}}},
+        ),
+        (
+            "apple-music",
+            "/api/albums/album1",
+            {
+                "data": [
+                    {
+                        "id": "album1",
+                        "attributes": {"name": "Nevermind", "artistName": 7},
+                        "relationships": {"tracks": {"data": []}},
+                    }
+                ]
+            },
+        ),
     ],
     ids=[
         "album-without-tracks",
@@ -2903,6 +2921,8 @@ def connect_catalog(app, client, service, body):
         "album-id-not-text",
         "album-search-id-not-text",
         "apple-song-search-name-not-text",
+        "apple-song-search-result-without-attributes",
+        "apple-album-artist-not-text",
     ],
 )
 def test_a_catalog_response_missing_what_it_should_hold_is_a_provider_error(
@@ -2937,6 +2957,44 @@ def test_a_storefront_reply_without_a_text_id_is_a_provider_error(tmp_path, stor
         assert response.status_code == 502
         assert response.json()["code"] == "provider_error"
         assert client.get("/api/session").json()["authenticated"] is False
+
+
+def test_a_malformed_reply_is_logged_by_where_it_didnt_fit_never_its_values(setup, caplog):
+    app, client = setup
+    albums = [
+        {"id": 1, "name": "SECRET-NAME", "artists": [{"name": "SECRET-ARTIST"}]},
+        {"id": "SECRET-ID", "name": 2, "images": "SECRET-IMAGE"},
+        {"id": "SECRET-ID", "name": "SECRET-NAME", "external_urls": {"spotify": 3}},
+    ]
+    connect_catalog(app, client, "spotify", {"albums": {"items": albums}})
+    response = client.get("/api/albums/search?q=nevermind")
+    assert response.status_code == 502
+    assert response.json()["code"] == "provider_error"
+    assert (
+        "Malformed spotify album search reply at albums.items.0.id (string_type), "
+        "albums.items.1.name (string_type), albums.items.1.images (list_type), 1 more"
+    ) in caplog.text
+    assert "SECRET" not in caplog.text
+
+
+def test_a_malformed_track_check_fails_the_publish_before_any_write(setup):
+    app, client = setup
+    connect(app, client)
+    calls = []
+
+    def upstream(request):
+        calls.append(request.method)
+        return httpx.Response(200, json={"id": "track1", "is_playable": "yes"})
+
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    response = client.post(
+        "/api/playlists",
+        json={"name": "Test", "trackIds": ["track1"]},
+        headers={**csrf(client), "Idempotency-Key": "malformed-check-key"},
+    )
+    assert response.json()["status"] == "failed"
+    assert response.json()["code"] == "provider_error"
+    assert calls == ["GET"]
 
 
 def test_catalog_search_failure_keeps_the_identification_for_review(recognition):
