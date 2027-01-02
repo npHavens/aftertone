@@ -6,8 +6,7 @@ import asyncio
 import logging
 import re
 import time
-from collections.abc import Coroutine, Iterator
-from contextlib import contextmanager
+from collections.abc import Coroutine
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, TypedDict, TypeVar
@@ -17,12 +16,30 @@ import anyio
 import httpx
 import jwt
 from cryptography.hazmat.primitives.asymmetric import ec
+from pydantic import ValidationError
 
+from .catalog import (
+    AppleAlbum,
+    AppleAlbumLookup,
+    ApplePlayability,
+    AppleSearch,
+    AppleSong,
+    AppleTrackPage,
+    ProviderAlbum,
+    ProviderTrack,
+    Reply,
+    SpotifyAlbum,
+    SpotifyAlbumSearch,
+    SpotifyAlbumWithTracks,
+    SpotifyPlayability,
+    SpotifyTrack,
+    SpotifyTrackPage,
+    SpotifyTrackSearch,
+)
 from .core import (
     Operation,
     Problem,
     PublishPayload,
-    ServiceName,
     Session,
     SessionData,
     Settings,
@@ -39,6 +56,8 @@ PROVIDER_TIMEOUT_SECONDS = 30
 VALIDATION_CONCURRENCY = 8
 # Apple Music's multi-song lookup takes up to this many IDs in one request.
 APPLE_SONG_BATCH = 300
+# The most pages of an album's tracks read, so a reply whose next page never ends can't loop.
+ALBUM_PAGE_LIMIT = 100
 APPLE_SERVER_TOKEN_LIFETIME = 3600
 # Server calls use the token at once, so it's reused until five minutes before it expires.
 APPLE_SERVER_TOKEN_MIN_REMAINING = 300
@@ -78,39 +97,16 @@ PREFLIGHT_FAILED = (
     "Track checks failed before anything was written. Review your selection and try again."
 )
 
-# A JSON object from Spotify or Apple Music. Only the fields the adapters read are relied on.
+# A JSON object from Spotify or Apple Music. Catalog replies are read through parse_reply() and
+# the items they list through parse_items().
 ProviderJSON = dict[str, Any]
-# What reading a response that isn't shaped as the adapters expect raises, such as a missing key.
-MALFORMED_CATALOG_ERRORS = (KeyError, IndexError, TypeError, AttributeError)
+# The most places a malformed reply's or item's warning names, so one can't flood the log.
+MALFORMED_PLACES_LOGGED = 3
 Result = TypeVar("Result")
-
-
-class ProviderTrack(TypedDict):
-    """A catalog track as the API returns it.
-
-    The frontend's ProviderTrack in types/index.ts mirrors it; change both together.
-    """
-
-    id: str
-    title: str
-    artist: str
-    durationMs: int | None
-    url: str | None
-
-
-class ProviderAlbum(TypedDict):
-    """A catalog album and its playable tracks, as the API returns it.
-
-    The frontend's ProviderAlbum in types/index.ts mirrors it; change both together.
-    """
-
-    id: str
-    service: ServiceName
-    title: str
-    artist: str
-    artworkUrl: str | None
-    url: str | None
-    tracks: list[ProviderTrack]
+# The catalog model a reply, or an item it lists, is read as.
+Model = TypeVar("Model", bound=Reply)
+# A page of an album's tracks, from either service.
+TrackPage = TypeVar("TrackPage", SpotifyTrackPage, AppleTrackPage)
 
 
 class SignedToken(TypedDict):
@@ -130,29 +126,65 @@ def invalid_response() -> Problem:
     return Problem("provider_error", "The music service returned an invalid response.", 502)
 
 
-@contextmanager
-def reading_response(what: str) -> Iterator[None]:
-    """Report a reply the block can't read as provider_error, instead of a server error.
+def album_pages_exceeded() -> Problem:
+    """Return the error for an album whose tracks run past ALBUM_PAGE_LIMIT pages."""
+    return Problem("provider_error", "Album track pagination exceeded the safety limit.", 502)
 
-    what names the reply in the log, such as "spotify album search". Only the error's class is
-    logged, never the reply.
+
+def misfits(error: ValidationError, prefix: tuple[int, ...] = ()) -> str:
+    """Return where a reply didn't fit and pydantic's error type for each place, never its values.
+
+    Up to MALFORMED_PLACES_LOGGED places are named, such as tracks (missing) or
+    attributes.name (string_type), and the rest are counted. prefix goes before each place, such
+    as an item's position in its list.
+    """
+    details = error.errors(include_url=False, include_input=False)
+    places = []
+    for detail in details[:MALFORMED_PLACES_LOGGED]:
+        place = ".".join(str(part) for part in (*prefix, *detail["loc"])) or "reply"
+        places.append(f"{place} ({detail['type']})")
+    if len(details) > MALFORMED_PLACES_LOGGED:
+        places.append(f"{len(details) - MALFORMED_PLACES_LOGGED} more")
+    return ", ".join(places)
+
+
+def parse_reply(model: type[Model], reply: object, what: str) -> Model:
+    """Return a catalog reply read as model, or raise provider_error if it doesn't fit.
+
+    what names the reply in the log, such as "spotify album search". The warning gives where
+    the reply didn't fit and why (see misfits()), never its values.
     """
     try:
-        yield
-    except MALFORMED_CATALOG_ERRORS as error:
-        logger.warning("Malformed %s reply (%s)", what, type(error).__name__)
-        raise invalid_response() from error
+        return model.model_validate(reply)
+    except ValidationError as error:
+        logger.warning("Malformed %s reply at %s", what, misfits(error))
+        # Not chained: the validation error's message quotes the reply's values, which are
+        # catalog content, so a traceback that showed it would put them in the log.
+        raise invalid_response() from None
 
 
-def catalog_text(value: object) -> str:
-    """Return value if it's a non-empty string, as catalog IDs and names must be.
+def parse_items(model: type[Model], items: list[object], what: str) -> list[Model]:
+    """Return the items a reply lists that fit model, skipping the rest, such as a null item.
 
-    Anything else raises TypeError, so inside reading_response() it becomes provider_error
-    where it's read, instead of failing later wherever the value is used.
+    An item that doesn't fit leaves out only itself, as an unplayable one does, instead of
+    failing the whole reply. One warning counts the skipped items and says where the first
+    didn't fit, such as 1.name (string_type) for the second item, never their values.
     """
-    if not isinstance(value, str) or not value:
-        raise TypeError("expected a non-empty string")
-    return value
+    parsed: list[Model] = []
+    skipped = 0
+    first_misfits = ""
+    for position, item in enumerate(items):
+        try:
+            parsed.append(model.model_validate(item))
+        except ValidationError as error:
+            if not skipped:
+                first_misfits = misfits(error, (position,))
+            skipped += 1
+    if skipped:
+        logger.warning(
+            "Skipped %d malformed items in %s reply, the first at %s", skipped, what, first_misfits
+        )
+    return parsed
 
 
 async def finish_even_if_cancelled(work: Coroutine[Any, Any, Result]) -> Result:
@@ -274,18 +306,6 @@ def log_refusal(method: str, url: str, response: httpx.Response) -> None:
         f", retry after {retry_after}{unit}" if retry_after else "",
         f": {detail}" if detail else "",
     )
-
-
-def spotify_track_available(track: ProviderJSON, track_id: str) -> bool:
-    """Return whether Spotify will play track_id, or a relinked equivalent, for this user."""
-    if track.get("is_playable") is False or track.get("restrictions"):
-        return False
-    same_track = (
-        track.get("id") == track_id or (track.get("linked_from") or {}).get("id") == track_id
-    )
-    # Spotify may relink to a playable equivalent in the user's market. Development Mode
-    # responses no longer include linked_from, so is_playable is the remaining signal.
-    return same_track or track.get("is_playable") is True
 
 
 class Providers:
@@ -475,80 +495,27 @@ class Providers:
         )
         self.store.save(session)
 
-    def album_shape(self, item: ProviderJSON, service: ServiceName) -> ProviderAlbum:
-        """Convert a Spotify or Apple Music album into the app's album, with no tracks yet."""
-        if service == "spotify":
-            return {
-                "id": catalog_text(item["id"]),
-                "service": service,
-                "title": catalog_text(item["name"]),
-                "artist": ", ".join(artist["name"] for artist in item.get("artists", [])),
-                "artworkUrl": next((image["url"] for image in item.get("images", [])), None),
-                "url": item.get("external_urls", {}).get("spotify"),
-                "tracks": [],
-            }
-        attributes = item["attributes"]
-        art = attributes.get("artwork", {}).get("url")
-        return {
-            "id": catalog_text(item["id"]),
-            "service": service,
-            "title": catalog_text(attributes["name"]),
-            "artist": attributes.get("artistName", ""),
-            "artworkUrl": art.replace("{w}", "400").replace("{h}", "400") if art else None,
-            "url": attributes.get("url"),
-            "tracks": [],
-        }
-
-    def track_shape(self, track: ProviderJSON, service: ServiceName) -> ProviderTrack:
-        """Convert a Spotify or Apple Music track into the app's track."""
-        if service == "spotify":
-            return {
-                "id": catalog_text(track["id"]),
-                "title": catalog_text(track["name"]),
-                "artist": ", ".join(artist["name"] for artist in track.get("artists", [])),
-                "durationMs": track.get("duration_ms"),
-                "url": track.get("external_urls", {}).get("spotify"),
-            }
-        attributes = track["attributes"]
-        return {
-            "id": catalog_text(track["id"]),
-            "title": catalog_text(attributes["name"]),
-            "artist": attributes.get("artistName", ""),
-            "durationMs": attributes.get("durationInMillis"),
-            "url": attributes.get("url"),
-        }
-
-    def playable_track(self, track: ProviderJSON, service: ServiceName) -> bool:
-        """Return whether preflight would accept this album track."""
-        # Offer only what preflight will accept, so a confirmed album can always be published.
-        if service == "spotify":
-            return spotify_track_available(track, track["id"])
-        # Album track lists can include music videos, which are not playlist songs.
-        return track.get("type") == "songs" and bool(track.get("attributes", {}).get("playParams"))
-
     async def search(self, session: Session, q: str, offset: int = 0) -> list[ProviderAlbum]:
         """Search the session's catalog and return up to 10 albums, starting at offset."""
-        service = session["data"]["service"]
-        if service == "spotify":
+        if session["data"]["service"] == "spotify":
             result = await self.request(
                 session,
                 "GET",
                 "/search",
                 params={"q": q, "type": "album", "limit": 10, "offset": offset},
             )
-            with reading_response("spotify album search"):
-                items = result.get("albums", {}).get("items", [])
-        else:
-            result = await self.request(
-                session,
-                "GET",
-                "/v1/catalog/" + session["data"]["storefront"] + "/search",
-                params={"term": q, "types": "albums", "limit": 10, "offset": offset},
-            )
-            with reading_response("apple-music album search"):
-                items = result.get("results", {}).get("albums", {}).get("data", [])
-        with reading_response(service + " album search"):
-            return [self.album_shape(item, service) for item in items]
+            found = parse_reply(SpotifyAlbumSearch, result, "spotify album search").albums
+            albums = parse_items(SpotifyAlbum, found.items, "spotify album search")
+            return [album.shape() for album in albums]
+        result = await self.request(
+            session,
+            "GET",
+            "/v1/catalog/" + session["data"]["storefront"] + "/search",
+            params={"term": q, "types": "albums", "limit": 10, "offset": offset},
+        )
+        results = parse_reply(AppleSearch, result, "apple-music album search").results
+        apple_albums = parse_items(AppleAlbum, results.albums.data, "apple-music album search")
+        return [album.shape() for album in apple_albums]
 
     async def search_tracks(
         self,
@@ -562,8 +529,7 @@ class Providers:
         Songs the service marks as unplayable are left out. Publishing still checks each chosen
         song, so one the service won't play for this user fails preflight before any write.
         """
-        service = session["data"]["service"]
-        if service == "spotify":
+        if session["data"]["service"] == "spotify":
             # No market: Spotify answers a search with market=from_token with 403 "Insufficient
             # client scope" under this app's playlist-modify-private scope. Results without a
             # market still carry is_playable, but Spotify doesn't document which country it
@@ -576,21 +542,19 @@ class Providers:
                 params={"q": q, "type": "track", "limit": limit},
                 timeout=timeout,
             )
-            with reading_response("spotify song search"):
-                items = result.get("tracks", {}).get("items", [])
-        else:
-            result = await self.request(
-                session,
-                "GET",
-                "/v1/catalog/" + session["data"]["storefront"] + "/search",
-                params={"term": q, "types": "songs", "limit": limit},
-                timeout=timeout,
-            )
-            with reading_response("apple-music song search"):
-                items = result.get("results", {}).get("songs", {}).get("data", [])
-        with reading_response(service + " song search"):
-            playable = [item for item in items if self.playable_track(item, service)]
-            return [self.track_shape(item, service) for item in playable]
+            found = parse_reply(SpotifyTrackSearch, result, "spotify song search").tracks
+            tracks = parse_items(SpotifyTrack, found.items, "spotify song search")
+            return [track.shape() for track in tracks if track.playable()]
+        result = await self.request(
+            session,
+            "GET",
+            "/v1/catalog/" + session["data"]["storefront"] + "/search",
+            params={"term": q, "types": "songs", "limit": limit},
+            timeout=timeout,
+        )
+        results = parse_reply(AppleSearch, result, "apple-music song search").results
+        songs = parse_items(AppleSong, results.songs.data, "apple-music song search")
+        return [song.shape() for song in songs if song.playable()]
 
     async def find_track(
         self, session: Session, artist: str, title: str, timeout: float
@@ -615,50 +579,68 @@ class Providers:
         return live
 
     async def album(self, session: Session, album_id: str) -> ProviderAlbum:
-        """Return an album with its playable tracks, reading at most 100 pages of tracks."""
+        """Return an album with its playable tracks, reading at most ALBUM_PAGE_LIMIT pages."""
         if not re.fullmatch(r"[A-Za-z0-9.\-]+", album_id):
             raise Problem("invalid_id", "Invalid catalog album ID.")
-        service = session["data"]["service"]
-        if service == "spotify":
-            # The user's market adds is_playable, matching what preflight checks.
-            item = await self.request(
-                session, "GET", "/albums/" + album_id, params={"market": "from_token"}
-            )
-            with reading_response("spotify album"):
-                page = item["tracks"]
-        else:
-            result = await self.request(
-                session,
-                "GET",
-                "/v1/catalog/" + session["data"]["storefront"] + "/albums/" + album_id,
-            )
-            if not result.get("data"):
-                raise Problem("catalog_miss", "Album unavailable in your storefront.", 404)
-            with reading_response("apple-music album"):
-                item = result["data"][0]
-                page = item["relationships"]["tracks"]
-        with reading_response(service + " album"):
-            album = self.album_shape(item, service)
-        # Spotify tracks it said are playable in the user's market, as preflight would. A page
+        if session["data"]["service"] == "spotify":
+            return await self._spotify_album(session, album_id)
+        return await self._apple_album(session, album_id)
+
+    async def _spotify_album(self, session: Session, album_id: str) -> ProviderAlbum:
+        """Return a Spotify album with the tracks it says this user can play."""
+        # The user's market adds is_playable, matching what preflight checks.
+        result = await self.request(
+            session, "GET", "/albums/" + album_id, params={"market": "from_token"}
+        )
+        item = parse_reply(SpotifyAlbumWithTracks, result, "spotify album")
+        album = item.shape()
+        # Tracks Spotify said are playable in the user's market, as preflight would. A page
         # without is_playable, such as one whose next URL dropped the market, verifies nothing.
-        # Apple Music tracks are never recorded: its preflight checks APPLE_SONG_BATCH tracks per
-        # request, so a playlist of a few hundred costs one or two requests anyway.
+        # They're recorded only once every page has been read.
         verified: list[str] = []
-        for _ in range(100):
-            with reading_response(service + " album tracks"):
-                for track in page.get("items" if service == "spotify" else "data", []):
-                    if self.playable_track(track, service):
-                        album["tracks"].append(self.track_shape(track, service))
-                        if service == "spotify" and track.get("is_playable") is True:
-                            verified.append(track["id"])
-                next_page = page.get("next")
-            if not next_page:
-                self.verified.remember(session["id"], verified)
-                return album
-            if not isinstance(next_page, str):
-                raise invalid_response()
-            page = await self.request(session, "GET", next_page)
-        raise Problem("provider_error", "Album track pagination exceeded the safety limit.", 502)
+        for page in await self._track_pages(session, item.tracks, "spotify album tracks"):
+            for track in parse_items(SpotifyTrack, page.items, "spotify album tracks"):
+                if track.playable():
+                    album["tracks"].append(track.shape())
+                    if track.is_playable is True:
+                        verified.append(track.id)
+        self.verified.remember(session["id"], verified)
+        return album
+
+    async def _apple_album(self, session: Session, album_id: str) -> ProviderAlbum:
+        """Return an Apple Music album with its playable songs."""
+        result = await self.request(
+            session,
+            "GET",
+            "/v1/catalog/" + session["data"]["storefront"] + "/albums/" + album_id,
+        )
+        if not result.get("data"):
+            raise Problem("catalog_miss", "Album unavailable in your storefront.", 404)
+        item = parse_reply(AppleAlbumLookup, result, "apple-music album").data[0]
+        album = item.shape()
+        # Apple Music tracks are never recorded as verified: its preflight checks
+        # APPLE_SONG_BATCH tracks per request, so a playlist of a few hundred costs one or two
+        # requests anyway.
+        tracks = item.relationships.tracks
+        for page in await self._track_pages(session, tracks, "apple-music album tracks"):
+            songs = parse_items(AppleSong, page.data, "apple-music album tracks")
+            album["tracks"].extend(song.shape() for song in songs if song.playable())
+        return album
+
+    async def _track_pages(self, session: Session, page: TrackPage, what: str) -> list[TrackPage]:
+        """Return an album's track pages: page, the first, then each one a next leads to.
+
+        Stops with provider_error after ALBUM_PAGE_LIMIT pages, or at a page whose reply doesn't
+        fit, so a caller sees every page or none.
+        """
+        pages = [page]
+        while page.next:
+            if len(pages) == ALBUM_PAGE_LIMIT:
+                raise album_pages_exceeded()
+            result = await self.request(session, "GET", page.next)
+            page = parse_reply(type(page), result, what)
+            pages.append(page)
+        return pages
 
     async def validate_spotify_tracks(self, session: Session, ids: list[str]) -> None:
         """Check that every Spotify track is still available, raising the earliest failure."""
@@ -702,7 +684,8 @@ class Providers:
         track = await self.request(
             session, "GET", "/tracks/" + track_id, params={"market": "from_token"}
         )
-        if not spotify_track_available(track, track_id):
+        playability = parse_reply(SpotifyPlayability, track, "spotify track")
+        if not playability.plays(track_id):
             raise unavailable_track()
 
     async def validate_apple_tracks(self, session: Session, ids: list[str]) -> None:
@@ -716,16 +699,15 @@ class Providers:
         for start in range(0, len(ids), APPLE_SONG_BATCH):
             batch = ids[start : start + APPLE_SONG_BATCH]
             result = await self.request(session, "GET", path, params={"ids": ",".join(batch)})
-            # A reply that isn't shaped as expected confirms nothing, so its tracks fail the check.
-            songs = [song for song in result.get("data") or [] if isinstance(song, dict)]
-            found = {song.get("id"): song for song in songs}
+            # A reply, or a song, that isn't shaped as expected confirms nothing, so its tracks
+            # fail the check instead of failing the publish as provider_error.
+            data = result.get("data")
+            listed = data if isinstance(data, list) else []
+            songs = parse_items(ApplePlayability, listed, "apple-music song lookup")
+            found = {song.id: song for song in songs}
             for track_id in batch:
                 song = found.get(track_id)
-                if (
-                    not song
-                    or song.get("type") != "songs"
-                    or not (song.get("attributes") or {}).get("playParams")
-                ):
+                if song is None or not song.playable():
                     raise unavailable_track()
 
     def fail_preflight(self, op: Operation, *, code: str, message: str) -> Operation:

@@ -4,10 +4,13 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 
+from app.catalog import AppleAlbumLookup, AppleStorefronts
+from app.core import Problem
 from app.providers import (
     ERROR_DETAIL_LIMIT,
     endpoint,
     log_refusal,
+    parse_reply,
     provider_error_detail,
     retry_after_seconds,
 )
@@ -161,3 +164,11 @@ def test_a_refusal_is_logged_with_its_status_and_what_the_service_said(caplog, r
 )
 def test_the_log_names_the_api_without_its_query_or_ids(url, logged):
     assert endpoint(url) == logged
+
+
+@pytest.mark.parametrize("model", [AppleAlbumLookup, AppleStorefronts])
+def test_a_reply_without_the_first_item_it_needs_is_a_provider_error(model, caplog):
+    with pytest.raises(Problem) as raised:
+        parse_reply(model, {"data": []}, "apple-music")
+    assert raised.value.code == "provider_error"
+    assert "Malformed apple-music reply at data (too_short)" in caplog.text

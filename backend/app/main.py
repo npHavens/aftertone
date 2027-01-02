@@ -24,15 +24,9 @@ from PIL import Image, ImageOps
 from pydantic import BaseModel, Field, StringConstraints
 from starlette.middleware.base import RequestResponseEndpoint
 
+from .catalog import AppleStorefronts, ProviderAlbum, ProviderTrack
 from .core import Operation, Problem, PublishPayload, RateLimiter, Session, Settings, Store
-from .providers import (
-    MALFORMED_CATALOG_ERRORS,
-    ProviderAlbum,
-    Providers,
-    ProviderTrack,
-    catalog_text,
-    reading_response,
-)
+from .providers import Providers, parse_reply
 
 if TYPE_CHECKING:
     # For type checking only. At runtime the SDK is imported when recognition first runs.
@@ -544,8 +538,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise Problem(
                 "provider_authorization", "Apple Music could not determine your storefront.", 401
             )
-        with reading_response("apple-music storefront"):
-            storefront = catalog_text(result["data"][0]["id"])
+        storefront = parse_reply(AppleStorefronts, result, "apple-music storefront").data[0].id
         raw, new = store.create(
             {
                 "service": "apple-music",
@@ -756,12 +749,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ) -> DescribedSong:
             # A failed lookup leaves only its song unchecked, like a failed catalog search
             # after recognition. Authorization failures are raised, because every lookup would
-            # fail the same way. A malformed response is already a Problem, but a track whose
-            # title or artist isn't text still fails the match with a MALFORMED_CATALOG_ERRORS.
+            # fail the same way. A malformed response is a Problem too.
             proposal: ProposedSong = {"artist": song.artist, "title": song.title}
             if isinstance(result, Problem) and result.code in RECONNECT_CODES:
                 raise result
-            if isinstance(result, (Problem, TimeoutError, *MALFORMED_CATALOG_ERRORS)):
+            if isinstance(result, (Problem, TimeoutError)):
                 return {"proposal": proposal, "status": "lookup_failed", "track": None}
             if isinstance(result, BaseException):
                 raise result

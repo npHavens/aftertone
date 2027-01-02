@@ -1090,6 +1090,12 @@ def test_apple_music_checks_tracks_up_to_300_at_a_time(setup, count, batches):
         {"other_type": {"track150"}},
         {"failure": httpx.Response(200, json={"data": None})},
         {"failure": httpx.Response(200, json={"data": [None]})},
+        {"failure": httpx.Response(200, json={"data": "none"})},
+        {
+            "failure": httpx.Response(
+                200, json={"data": [{"type": "songs", "attributes": {"playParams": {"id": "x"}}}]}
+            )
+        },
     ],
     ids=[
         "left out of the reply",
@@ -1098,6 +1104,8 @@ def test_apple_music_checks_tracks_up_to_300_at_a_time(setup, count, batches):
         "not a song",
         "data is null",
         "an entry is null",
+        "data is not a list",
+        "an entry without an ID",
     ],
 )
 def test_an_unavailable_apple_track_fails_the_publish_before_any_write(setup, catalog):
@@ -1982,6 +1990,21 @@ def track_ids(songs):
     return [song["track"]["id"] for song in songs]
 
 
+def test_a_song_search_result_that_doesnt_fit_is_skipped_and_the_song_still_found(recognition):
+    client, model = recognition
+    model.reply = '{"songs": [{"artist": "The Beatles", "title": "Hey Jude"}]}'
+    use_catalog(
+        client,
+        search_results(
+            None, {"id": "x", "name": None}, spotify_track("t1", "The Beatles", "Hey Jude")
+        ),
+    )
+    response = describe(client)
+    assert response.status_code == 200
+    assert track_ids(response.json()["songs"]) == ["t1"]
+    assert response.json()["missed"] == []
+
+
 PROPOSALS = (
     '{"songs": [{"artist": "The Beatles", "title": "Hey Jude"},'
     ' {"artist": "Bill Withers", "title": "Ain\'t No Sunshine"}]}'
@@ -2852,24 +2875,50 @@ def connect_catalog(app, client, service, body):
     )
 
 
+def apple_album_item(album_id, tracks=None):
+    album = {"id": album_id, "attributes": {"name": "Nevermind", "artistName": "Nirvana"}}
+    if tracks is not None:
+        album["relationships"] = {"tracks": {"data": tracks}}
+    return album
+
+
+SPOTIFY_TRACK = spotify_track("track1", "Nirvana", "Smells Like Teen Spirit")
+
+
 @pytest.mark.parametrize(
-    "service, path, body",
+    "service, path, body, listed, what, first_place",
     [
-        ("spotify", "/api/albums/album1", {"id": "album1", "name": "Nevermind"}),
-        ("spotify", "/api/albums/album1", {"id": "album1", "tracks": {"items": []}}),
-        ("spotify", "/api/albums/album1", {"id": "album1", "name": "N", "tracks": {"items": [7]}}),
-        ("spotify", "/api/albums/album1", {"id": "album1", "name": "N", "tracks": {"next": 7}}),
-        ("apple-music", "/api/albums/album1", {"data": [{"id": "album1"}]}),
-        ("apple-music", "/api/albums/album1", {"data": {"id": "album1"}}),
-        ("spotify", "/api/albums/search?q=nevermind", {"albums": [{"id": "album1"}]}),
-        ("apple-music", "/api/albums/search?q=nevermind", {"results": {"albums": {"data": [{}]}}}),
-        ("spotify", "/api/tracks/search?q=teen+spirit", {"tracks": {"items": [{"name": "x"}]}}),
-        ("apple-music", "/api/tracks/search?q=teen+spirit", {"results": {"songs": "none"}}),
-        ("spotify", "/api/albums/album1", {"id": 5, "name": "N", "tracks": {"items": []}}),
         (
             "spotify",
             "/api/albums/search?q=nevermind",
-            {"albums": {"items": [{"id": 123, "name": "N"}]}},
+            {"albums": {"items": [{"id": 123, "name": "SECRET-NAME"}, spotify_album("album1")]}},
+            ("albums", "album1"),
+            "spotify album search",
+            "0.id (string_type)",
+        ),
+        (
+            "spotify",
+            "/api/albums/search?q=nevermind",
+            {"albums": {"items": [None, spotify_album("album1")]}},
+            ("albums", "album1"),
+            "spotify album search",
+            "0 (model_type)",
+        ),
+        (
+            "apple-music",
+            "/api/albums/search?q=nevermind",
+            {"results": {"albums": {"data": [{"id": "SECRET-ID"}, apple_album_item("album1")]}}},
+            ("albums", "album1"),
+            "apple-music album search",
+            "0.attributes (missing)",
+        ),
+        (
+            "spotify",
+            "/api/tracks/search?q=teen+spirit",
+            {"tracks": {"items": [{"name": "SECRET-NAME"}, SPOTIFY_TRACK]}},
+            ("tracks", "track1"),
+            "spotify song search",
+            "0.id (missing)",
         ),
         (
             "apple-music",
@@ -2878,31 +2927,263 @@ def connect_catalog(app, client, service, body):
                 "results": {
                     "songs": {
                         "data": [
-                            {
-                                "id": "song1",
-                                "type": "songs",
-                                "attributes": {"name": None, "playParams": {"id": "song1"}},
-                            }
+                            {"id": "SECRET-ID", "type": "songs", "attributes": {"name": None}},
+                            apple_song("song1"),
                         ]
                     }
                 }
+            },
+            ("tracks", "song1"),
+            "apple-music song search",
+            "0.attributes.name (string_type)",
+        ),
+        (
+            "apple-music",
+            "/api/tracks/search?q=teen+spirit",
+            {
+                "results": {
+                    "songs": {"data": [{"id": "SECRET-ID", "type": "songs"}, apple_song("song1")]}
+                }
+            },
+            ("tracks", "song1"),
+            "apple-music song search",
+            "0.attributes (missing)",
+        ),
+        (
+            "spotify",
+            "/api/albums/album1",
+            {**spotify_album("album1"), "tracks": {"items": [7, SPOTIFY_TRACK]}},
+            ("tracks", "track1"),
+            "spotify album tracks",
+            "0 (model_type)",
+        ),
+        (
+            "apple-music",
+            "/api/albums/album1",
+            {
+                "data": [
+                    apple_album_item(
+                        "album1",
+                        [
+                            {"id": "SECRET-ID", "type": "songs", "attributes": {"name": 5}},
+                            apple_song("song1"),
+                        ],
+                    )
+                ]
+            },
+            ("tracks", "song1"),
+            "apple-music album tracks",
+            "0.attributes.name (string_type)",
+        ),
+    ],
+    ids=[
+        "album-search-id-not-text",
+        "album-search-null-item",
+        "apple-album-search-result-without-attributes",
+        "song-search-result-without-id",
+        "apple-song-search-name-not-text",
+        "apple-song-search-result-without-attributes",
+        "album-track-not-an-object",
+        "apple-album-track-name-not-text",
+    ],
+)
+def test_a_listed_item_that_doesnt_fit_is_skipped_and_logged_without_its_values(
+    setup, caplog, service, path, body, listed, what, first_place
+):
+    app, client = setup
+    connect_catalog(app, client, service, body)
+    response = client.get(path)
+    assert response.status_code == 200
+    key, good_id = listed
+    assert [item["id"] for item in response.json()[key]] == [good_id]
+    assert f"Skipped 1 malformed items in {what} reply, the first at {first_place}" in caplog.text
+    assert "SECRET" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "service, path, body, key",
+    [
+        (
+            "spotify",
+            "/api/albums/search?q=nevermind",
+            {"albums": {"items": [None, {"id": 1, "name": "N"}]}},
+            "albums",
+        ),
+        (
+            "apple-music",
+            "/api/tracks/search?q=teen+spirit",
+            {"results": {"songs": {"data": [None, {"id": "song1"}]}}},
+            "tracks",
+        ),
+        (
+            "spotify",
+            "/api/albums/album1",
+            {**spotify_album("album1"), "tracks": {"items": [None, {"id": "track1"}]}},
+            "tracks",
+        ),
+    ],
+    ids=["spotify-album-search", "apple-song-search", "spotify-album-tracks"],
+)
+def test_a_list_whose_items_all_dont_fit_is_empty_not_an_error(
+    setup, caplog, service, path, body, key
+):
+    app, client = setup
+    connect_catalog(app, client, service, body)
+    response = client.get(path)
+    assert response.status_code == 200
+    assert response.json()[key] == []
+    assert "Skipped 2 malformed items in " in caplog.text
+    assert "the first at 0 (model_type)" in caplog.text
+
+
+SECOND_PAGE = {
+    "spotify": "https://api.spotify.com/v1/albums/album1/tracks?offset=1",
+    "apple-music": "/v1/catalog/us/albums/album1/tracks?offset=1",
+}
+
+
+@pytest.mark.parametrize(
+    "service, first_page, second_page, warning",
+    [
+        (
+            "spotify",
+            {
+                **spotify_album("album1"),
+                "tracks": {"items": [SPOTIFY_TRACK], "next": SECOND_PAGE["spotify"]},
+            },
+            {"items": 7},
+            "Malformed spotify album tracks reply at items (list_type)",
+        ),
+        (
+            "apple-music",
+            {
+                "data": [
+                    apple_album_item("album1")
+                    | {
+                        "relationships": {
+                            "tracks": {
+                                "data": [apple_song("song1")],
+                                "next": SECOND_PAGE["apple-music"],
+                            }
+                        }
+                    }
+                ]
+            },
+            {"data": "none"},
+            "Malformed apple-music album tracks reply at data (list_type)",
+        ),
+    ],
+    ids=["spotify", "apple-music"],
+)
+def test_a_malformed_second_track_page_fails_the_album_and_verifies_nothing(
+    setup, caplog, service, first_page, second_page, warning
+):
+    app, client = setup
+    connect_service(app, client, service)
+    pages = []
+
+    def upstream(request):
+        pages.append(request.url.path)
+        return httpx.Response(200, json=first_page if len(pages) == 1 else second_page)
+
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    response = client.get("/api/albums/album1")
+    assert response.status_code == 502
+    assert response.json()["code"] == "provider_error"
+    assert len(pages) == 2
+    assert warning in caplog.text
+    assert app.state.providers.verified.expiries == {}
+
+
+def test_an_album_whose_cover_image_has_no_url_opens_without_artwork(setup):
+    app, client = setup
+    album = {**spotify_album("album1", with_tracks=True), "images": [{"height": 640}]}
+    connect_catalog(app, client, "spotify", album)
+    response = client.get("/api/albums/album1")
+    assert response.status_code == 200
+    assert response.json()["artworkUrl"] is None
+    assert [track["id"] for track in response.json()["tracks"]] == ["track1"]
+
+
+def test_only_an_albums_first_cover_image_is_checked(setup, caplog):
+    app, client = setup
+    album = {**spotify_album("album1"), "images": [{"url": "https://img/1"}, {"url": 5}, None]}
+    connect_catalog(app, client, "spotify", {"albums": {"items": [album]}})
+    response = client.get("/api/albums/search?q=nevermind")
+    assert response.status_code == 200
+    assert [album["artworkUrl"] for album in response.json()["albums"]] == ["https://img/1"]
+    assert "malformed" not in caplog.text.lower()
+
+
+@pytest.mark.parametrize(
+    "service, path, body",
+    [
+        ("spotify", "/api/albums/album1", {"id": "album1", "name": "Nevermind"}),
+        ("spotify", "/api/albums/album1", {"id": "album1", "tracks": {"items": []}}),
+        ("spotify", "/api/albums/album1", {"id": "album1", "name": "N", "tracks": {"items": 7}}),
+        ("spotify", "/api/albums/album1", {"id": "album1", "name": "N", "tracks": {"next": 7}}),
+        ("spotify", "/api/albums/album1", {"id": "album1", "name": "N", "tracks": {"next": "abc"}}),
+        (
+            "apple-music",
+            "/api/albums/album1",
+            {
+                "data": [
+                    {
+                        "id": "album1",
+                        "attributes": {"name": "Nevermind"},
+                        "relationships": {"tracks": {"data": [], "next": "abc"}},
+                    }
+                ]
+            },
+        ),
+        ("apple-music", "/api/albums/album1", {"data": [{"id": "album1"}]}),
+        ("apple-music", "/api/albums/album1", {"data": {"id": "album1"}}),
+        (
+            "apple-music",
+            "/api/albums/album1",
+            {
+                "data": [
+                    {
+                        "id": "album1",
+                        "attributes": {"name": "Nevermind"},
+                        "relationships": {"tracks": {"data": "none"}},
+                    }
+                ]
+            },
+        ),
+        ("spotify", "/api/albums/search?q=nevermind", {"albums": [{"id": "album1"}]}),
+        ("spotify", "/api/albums/search?q=nevermind", {"albums": {"items": None}}),
+        ("apple-music", "/api/tracks/search?q=teen+spirit", {"results": {"songs": "none"}}),
+        ("spotify", "/api/albums/album1", {"id": 5, "name": "N", "tracks": {"items": []}}),
+        (
+            "apple-music",
+            "/api/albums/album1",
+            {
+                "data": [
+                    {
+                        "id": "album1",
+                        "attributes": {"name": "Nevermind", "artistName": 7},
+                        "relationships": {"tracks": {"data": []}},
+                    }
+                ]
             },
         ),
     ],
     ids=[
         "album-without-tracks",
         "album-without-name",
-        "album-track-not-an-object",
+        "album-tracks-not-a-list",
         "album-next-page-not-a-url",
+        "album-next-page-not-a-spotify-url",
+        "apple-album-next-page-not-a-path",
         "apple-album-without-relationships",
         "apple-album-data-not-a-list",
+        "apple-album-tracks-not-a-list",
         "album-search-albums-not-an-object",
-        "apple-album-search-result-without-attributes",
-        "song-search-result-without-id",
+        "album-search-items-not-a-list",
         "apple-song-search-songs-not-an-object",
         "album-id-not-text",
-        "album-search-id-not-text",
-        "apple-song-search-name-not-text",
+        "apple-album-artist-not-text",
     ],
 )
 def test_a_catalog_response_missing_what_it_should_hold_is_a_provider_error(
@@ -2939,6 +3220,40 @@ def test_a_storefront_reply_without_a_text_id_is_a_provider_error(tmp_path, stor
         assert client.get("/api/session").json()["authenticated"] is False
 
 
+def test_a_malformed_reply_is_logged_by_where_it_didnt_fit_never_its_values(setup, caplog):
+    app, client = setup
+    album = {"id": 1, "name": 2, "artists": "SECRET-ARTIST", "external_urls": {"spotify": "SECRET"}}
+    connect_catalog(app, client, "spotify", album)
+    response = client.get("/api/albums/album1")
+    assert response.status_code == 502
+    assert response.json()["code"] == "provider_error"
+    assert (
+        "Malformed spotify album reply at id (string_type), name (string_type), "
+        "artists (list_type), 1 more"
+    ) in caplog.text
+    assert "SECRET" not in caplog.text
+
+
+def test_a_malformed_track_check_fails_the_publish_before_any_write(setup):
+    app, client = setup
+    connect(app, client)
+    calls = []
+
+    def upstream(request):
+        calls.append(request.method)
+        return httpx.Response(200, json={"id": "track1", "is_playable": "yes"})
+
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    response = client.post(
+        "/api/playlists",
+        json={"name": "Test", "trackIds": ["track1"]},
+        headers={**csrf(client), "Idempotency-Key": "malformed-check-key"},
+    )
+    assert response.json()["status"] == "failed"
+    assert response.json()["code"] == "provider_error"
+    assert calls == ["GET"]
+
+
 def test_catalog_search_failure_keeps_the_identification_for_review(recognition):
     client, model = recognition
     model.reply = IDENTIFIED
@@ -2957,18 +3272,19 @@ def test_catalog_search_failure_keeps_the_identification_for_review(recognition)
 def test_a_search_result_whose_album_id_isnt_text_keeps_the_identification(recognition):
     client, model = recognition
     model.reply = IDENTIFIED
-    client.app.state.providers.http = httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda request: httpx.Response(
-                200, json={"albums": {"items": [{"id": 123, "name": "Nevermind"}]}}
-            )
-        )
-    )
+
+    def upstream(request):
+        if request.url.path == "/v1/search":
+            items = [{"id": 123, "name": "Nevermind"}, spotify_album("album1")]
+            return httpx.Response(200, json={"albums": {"items": items}})
+        return httpx.Response(200, json=spotify_album("album1", with_tracks=True))
+
+    client.app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
     response = recognize(client)
     assert response.status_code == 200
     body = response.json()
-    assert body["candidates"] == []
-    assert body["selected"] is None
+    assert [album["id"] for album in body["candidates"]] == ["album1"]
+    assert body["selected"]["id"] == "album1"
     assert body["evidence"] == "Nirvana — Nevermind"
     assert len(model.calls) == 1
 
