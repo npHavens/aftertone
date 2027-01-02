@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, TypedDict, TypeVar
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 import anyio
 import httpx
@@ -52,6 +52,9 @@ APPLE_BROWSER_TOKEN_LIFETIME = 30 * 86400
 # The most characters of a provider's error message that are logged, so one odd response can't
 # flood the log.
 ERROR_DETAIL_LIMIT = 200
+# What a catalog album or track ID may hold, since each can go into a request's path. It starts
+# with a letter or digit, so it can't be "." or "..", which would move the request up the path.
+CATALOG_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9.\-]{0,99}")
 # The fixed words in the paths the adapters call. Any other path segment, such as a catalog or
 # playlist ID or Apple's storefront, is logged as "*".
 PATH_WORDS = {
@@ -83,6 +86,19 @@ ProviderJSON = dict[str, Any]
 # What reading a response that isn't shaped as the adapters expect raises, such as a missing key.
 MALFORMED_CATALOG_ERRORS = (KeyError, IndexError, TypeError, AttributeError)
 Result = TypeVar("Result")
+
+
+def check_request_path(url: str) -> None:
+    """Refuse a provider URL whose path could reach another endpoint than the one built.
+
+    A segment that is empty, "." or "..", even percent-encoded, or that decodes to hold a slash,
+    could move the request elsewhere with the user's token. Each ID is checked where it comes
+    in, with CATALOG_ID; this is the backstop for every path, including pagination URLs.
+    """
+    for segment in urlsplit(url).path.split("/")[1:]:
+        decoded = unquote(segment)
+        if decoded in {"", ".", ".."} or "/" in decoded or "\\" in decoded:
+            raise Problem("invalid_request", "That catalog request isn't valid.", 400)
 
 
 class ProviderTrack(TypedDict):
@@ -443,6 +459,7 @@ class Providers:
             url = path
         else:
             url = base + path
+        check_request_path(url)
         return await self.send(method, url, headers=headers, **kwargs)
 
     async def refresh_spotify_token(self, session: Session, data: SessionData) -> None:
@@ -616,7 +633,7 @@ class Providers:
 
     async def album(self, session: Session, album_id: str) -> ProviderAlbum:
         """Return an album with its playable tracks, reading at most 100 pages of tracks."""
-        if not re.fullmatch(r"[A-Za-z0-9.\-]+", album_id):
+        if not CATALOG_ID.fullmatch(album_id):
             raise Problem("invalid_id", "Invalid catalog album ID.")
         service = session["data"]["service"]
         if service == "spotify":

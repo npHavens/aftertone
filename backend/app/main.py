@@ -26,6 +26,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from .core import Operation, Problem, PublishPayload, RateLimiter, Session, Settings, Store
 from .providers import (
+    CATALOG_ID,
     MALFORMED_CATALOG_ERRORS,
     ProviderAlbum,
     Providers,
@@ -946,7 +947,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "Provide a unique publish key of 8–128 letters, numbers, hyphens or underscores.",
             )
         if not draft.name.strip() or any(
-            not re.fullmatch(r"[A-Za-z0-9.\-]{1,100}", track_id) for track_id in draft.trackIds
+            not CATALOG_ID.fullmatch(track_id) for track_id in draft.trackIds
         ):
             raise Problem(
                 "invalid_request", "Provide a playlist name and canonical catalog track IDs."

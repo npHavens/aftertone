@@ -25,7 +25,7 @@ from PIL import Image
 
 from app.core import Problem, RateLimiter, Settings, Store, VerifiedTracks
 from app.main import COOKIE, SONG_LOOKUPS, create_app, normalize_image
-from app.providers import PREFLIGHT_FAILED, UNCERTAIN_PUBLISH
+from app.providers import PREFLIGHT_FAILED, UNCERTAIN_PUBLISH, check_request_path
 
 ORIGIN = "http://127.0.0.1:3000"
 
@@ -790,6 +790,94 @@ def test_album_tracks_include_next_page(setup, service):
     assert len(paths) == 2
 
 
+@pytest.mark.parametrize("service", ["spotify", "apple-music"])
+@pytest.mark.parametrize(
+    "album_id",
+    [
+        # "." and ".." would move the provider request up the path, such as to /v1/.
+        "%2E",
+        "%2E%2E",
+        ".hidden",
+        "-flag",
+        "album%201",
+        "album1%3Bx",
+        "a" * 101,
+    ],
+)
+def test_an_album_id_that_isnt_one_is_refused_before_any_request(setup, service, album_id):
+    app, client = setup
+    connect_service(app, client, service)
+    requests = record_requests(app)
+    response = client.get("/api/albums/" + album_id)
+    assert response.status_code == 400
+    assert response.json()["code"] == "invalid_id"
+    assert requests == []
+
+
+@pytest.mark.parametrize("service", ["spotify", "apple-music"])
+@pytest.mark.parametrize("album_id", ["a" * 100, "a.b-c", "1440857781"])
+def test_an_album_id_at_the_edge_of_the_pattern_reaches_the_provider(setup, service, album_id):
+    app, client = setup
+    connect_service(app, client, service)
+    requests = record_requests(app, 404)
+    client.get("/api/albums/" + album_id)
+    assert [request.url.path.rsplit("/", 1)[-1] for request in requests] == [album_id]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://api.spotify.com/v1/albums/..",
+        "https://api.spotify.com/v1/albums/%2E%2E",
+        "https://api.spotify.com/v1/albums/.%2e/tracks",
+        "https://api.spotify.com/v1/albums/a%2Fb",
+        "https://api.spotify.com/v1/albums//tracks",
+        "https://api.music.apple.com/v1/catalog/us/albums/%2e/tracks?offset=1",
+    ],
+)
+def test_a_request_path_that_could_reach_another_endpoint_is_refused(url):
+    with pytest.raises(Problem) as refused:
+        check_request_path(url)
+    assert refused.value.code == "invalid_request"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://api.spotify.com/v1/albums/a.b-c",
+        "https://api.music.apple.com/v1/catalog/us/albums/1/tracks?offset=100",
+        "https://api.spotify.com/v1",
+    ],
+)
+def test_a_request_path_within_its_endpoint_is_allowed(url):
+    check_request_path(url)
+
+
+def test_a_pagination_url_that_leaves_its_endpoint_is_refused(setup):
+    app, client = setup
+    connect(app, client)
+    paths = []
+
+    def upstream(request):
+        paths.append(request.url.path)
+        return httpx.Response(
+            200,
+            json={
+                "id": "album1",
+                "name": "Album",
+                "tracks": {
+                    "items": [{"id": "t1", "name": "First"}],
+                    "next": "https://api.spotify.com/v1/albums/album1/%2E%2E/%2E%2E/me",
+                },
+            },
+        )
+
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    response = client.get("/api/albums/album1")
+    assert response.json()["code"] == "invalid_request"
+    assert paths == ["/v1/albums/album1"]
+
+
 def test_spotify_expired_refresh_requests_reconnect_without_catalog_call(setup):
     app, client = setup
     session = connect(app, client)
@@ -930,12 +1018,49 @@ def checking_upstream(album, checked):
     return upstream
 
 
-def publish_tracks(client, track_ids, key="verified-key"):
+def publish_response(client, track_ids, key="verified-key"):
     return client.post(
         "/api/playlists",
         json={"name": "Big mix", "trackIds": track_ids},
         headers={**csrf(client), "Idempotency-Key": key},
-    ).json()
+    )
+
+
+def publish_tracks(client, track_ids, key="verified-key"):
+    return publish_response(client, track_ids, key).json()
+
+
+def record_requests(app, status=500):
+    """Answer every provider request with status, and return the list they're recorded in."""
+    requests = []
+
+    def upstream(request):
+        requests.append(request)
+        return httpx.Response(status)
+
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    return requests
+
+
+@pytest.mark.parametrize("track_id", [".", "..", ".hidden", "-flag", "x" * 101, "a b"])
+def test_a_publish_with_a_track_id_that_isnt_one_is_refused_before_any_request(setup, track_id):
+    app, client = setup
+    connect(app, client)
+    requests = record_requests(app)
+    # Spotify checks each unverified track at /tracks/{id}, so ".." would check /v1/ instead.
+    response = publish_response(client, ["track1", track_id], "refused-key")
+    assert response.status_code == 400
+    assert response.json()["code"] == "invalid_request"
+    assert requests == []
+
+
+@pytest.mark.parametrize("track_id", ["a" * 100, "a.b-c"])
+def test_a_publish_keeps_track_ids_at_the_edge_of_the_pattern(setup, track_id):
+    app, client = setup
+    connect(app, client)
+    requests = record_requests(app, 404)
+    publish_response(client, [track_id], "edge-key")
+    assert [request.url.path for request in requests] == ["/v1/tracks/" + track_id]
 
 
 def test_tracks_from_this_sessions_album_lookups_skip_the_publish_check(setup):
