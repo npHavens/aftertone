@@ -98,6 +98,20 @@ export interface DescribeResult {
 // A described song in the playlist being reviewed. The user can find a track or remove it.
 export type DraftSong = DescribedSong & { id: string };
 
+// The playlist a tab is putting together, as the page's steps and summary see it. useScanner
+// and useDescribedSongs each return one, so the summary doesn't branch on where songs came from.
+export interface PlaylistDraft {
+  trackIds: string[];
+  // True while something still needs the user before the playlist can be made.
+  unresolved: boolean;
+  hasDraft: boolean;
+  // The summary's first counter: albums for photos, songs to fix for a description.
+  tally: { count: number; label: string };
+  // What the user should do next, under the publish button.
+  help: string;
+  reset: () => void;
+}
+
 export interface ScanItem {
   id: string;
   file: File;

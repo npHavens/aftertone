@@ -2,7 +2,18 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, errorMessage } from '@/lib/api';
 import { shrinkImage, validateImage } from '@/lib/image';
-import type { ScanItem, RecognitionResult, ProviderAlbum } from '@/types';
+import { selectedTrackIds } from '@/lib/playlist-selection';
+import type { PlaylistDraft, ScanItem, RecognitionResult, ProviderAlbum } from '@/types';
+
+function scannedHelp(unresolved: boolean, albumCount: number, trackCount: number): string {
+  if (trackCount > 500)
+    return 'Choose 500 tracks or fewer. Open an album’s track list to deselect songs.';
+  if (unresolved) return 'Review every album before creating your playlist.';
+  if (albumCount > 0 && !trackCount)
+    return 'Choose at least one track from your albums to create a playlist.';
+
+  return 'Your albums, in your order. Ready when you are.';
+}
 
 export function useScanner(
   csrf: string | undefined,
@@ -164,5 +175,19 @@ export function useScanner(
     commit(next);
   };
 
-  return { items, error, addFiles, remove, choose, toggleTrack, retry, move, reset };
+  const albumCount = items.filter((item) => item.status === 'confirmed' && item.album).length;
+  const trackIds = selectedTrackIds(items);
+  // Every photo must have its album confirmed or be removed first.
+  const unresolved = items.some((item) => item.status !== 'confirmed');
+
+  const draft: PlaylistDraft = {
+    trackIds,
+    unresolved,
+    hasDraft: !!items.length,
+    tally: { count: albumCount, label: 'albums' },
+    help: scannedHelp(unresolved, albumCount, trackIds.length),
+    reset,
+  };
+
+  return { ...draft, items, error, addFiles, remove, choose, toggleTrack, retry, move };
 }
