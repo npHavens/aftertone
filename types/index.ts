@@ -56,10 +56,13 @@ export interface ProviderAlbum {
   tracks: ProviderTrack[];
 }
 
+// Mirrors GET /api/session in backend/app/main.py. service is the active one, which catalog
+// lookups and publishing use; connected lists every service the session holds, in a stable order.
 export interface Session {
   authenticated: boolean;
   sessionScope?: string;
   service: StreamingService | null;
+  connected: StreamingService[];
   csrfToken: string;
   capabilities: { spotify: boolean; appleMusic: boolean; recognition: boolean };
   setupRequired: string[];

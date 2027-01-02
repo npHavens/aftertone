@@ -24,13 +24,25 @@ from PIL import Image, ImageOps
 from pydantic import BaseModel, Field, StringConstraints
 from starlette.middleware.base import RequestResponseEndpoint
 
-from .core import Operation, Problem, PublishPayload, RateLimiter, Session, Settings, Store
+from .core import (
+    Connections,
+    Operation,
+    Problem,
+    PublishPayload,
+    RateLimiter,
+    Session,
+    Settings,
+    Store,
+    active_service_connected,
+    connected_services,
+)
 from .providers import (
     MALFORMED_CATALOG_ERRORS,
     ProviderAlbum,
     Providers,
     ProviderTrack,
     catalog_text,
+    not_connected,
     reading_response,
 )
 
@@ -376,8 +388,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session: Session | None = getattr(request.state, "session", None) or store.get(
             request.cookies.get(COOKIE)
         )
-        if not session or (authenticated and not session["data"].get("service")):
-            raise Problem("unauthenticated", "Connect your music service to continue.", 401)
+        if not session or (authenticated and not active_service_connected(session["data"])):
+            raise not_connected()
         return session
 
     def cookie(response: Response, raw: str) -> None:
@@ -406,8 +418,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         caps = settings.capabilities()
         response = JSONResponse(
             {
-                "authenticated": bool(session["data"].get("service")),
+                "authenticated": active_service_connected(session["data"]),
                 "service": session["data"].get("service"),
+                "connected": connected_services(session["data"]),
                 "csrfToken": session["csrf"],
                 "sessionScope": Store.digest("public-scope:" + session["id"]),
                 "capabilities": caps,
@@ -504,14 +517,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             or not isinstance(token.get("expires_in"), (int, float))
         ):
             return connection_return("failed")
-        raw, new = store.create(
-            {
-                "service": "spotify",
-                "access_token": token["access_token"],
-                "refresh_token": token["refresh_token"],
-                "expires": time.time() + token["expires_in"],
-            }
-        )
+        # A service the session already connected stays connected; Spotify becomes active.
+        connections: Connections = session["data"].get("connections", {}).copy()
+        connections["spotify"] = {
+            "access_token": token["access_token"],
+            "refresh_token": token["refresh_token"],
+            "expires": time.time() + token["expires_in"],
+        }
+        raw, new = store.create({"service": "spotify", "connections": connections})
         store.delete(session["id"])
         response = RedirectResponse(settings.origin + "/?connected=spotify")
         cookie(response, raw)
@@ -546,13 +559,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         with reading_response("apple-music storefront"):
             storefront = catalog_text(result["data"][0]["id"])
-        raw, new = store.create(
-            {
-                "service": "apple-music",
-                "user_token": grant.musicUserToken,
-                "storefront": storefront,
-            }
-        )
+        # A service the session already connected stays connected; Apple Music becomes active.
+        connections: Connections = session["data"].get("connections", {}).copy()
+        connections["apple-music"] = {"user_token": grant.musicUserToken, "storefront": storefront}
+        raw, new = store.create({"service": "apple-music", "connections": connections})
         store.delete(session["id"])
         response = JSONResponse({"authenticated": True, "service": "apple-music"})
         cookie(response, raw)

@@ -11,7 +11,7 @@ import time
 from collections.abc import Hashable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, NotRequired, Self, TypedDict
+from typing import Any, Literal, NotRequired, Self, TypedDict, cast
 
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.fernet import Fernet
@@ -31,21 +31,45 @@ class OAuthState(TypedDict):
     expires: float
 
 
-class SessionData(TypedDict, total=False):
-    """The encrypted part of a session: the connected service's credentials, if any.
+class SpotifyCredentials(TypedDict):
+    """A Spotify connection: its OAuth tokens and when the access token expires (a Unix time)."""
 
-    A Spotify session has access_token, refresh_token and expires (a Unix time). An Apple Music
-    session has user_token and storefront. oauth holds a Spotify sign-in that hasn't reached
-    its callback yet.
-    """
-
-    service: ServiceName
-    oauth: OAuthState
     access_token: str
     refresh_token: str
     expires: float
+
+
+class AppleMusicCredentials(TypedDict):
+    """An Apple Music connection: the Music User Token and the user's storefront, such as "us"."""
+
     user_token: str
     storefront: str
+
+
+# Each connected service's credentials, keyed by service name. Functional syntax, because
+# "apple-music" isn't a valid identifier.
+Connections = TypedDict(
+    "Connections",
+    {"spotify": SpotifyCredentials, "apple-music": AppleMusicCredentials},
+    total=False,
+)
+
+# The services a session can connect, in the order the session reports them.
+SERVICE_ORDER: tuple[ServiceName, ...] = ("spotify", "apple-music")
+
+
+class SessionData(TypedDict, total=False):
+    """The encrypted part of a session.
+
+    connections holds the credentials of every service the session has connected. service is
+    the active one, which catalog lookups and publishing use; the session counts as connected
+    only while connections holds it. oauth holds a Spotify sign-in that hasn't reached its
+    callback yet.
+    """
+
+    service: ServiceName
+    connections: Connections
+    oauth: OAuthState
 
 
 class Session(TypedDict):
@@ -194,6 +218,53 @@ class Settings:
         }
 
 
+def connected_services(data: SessionData) -> list[ServiceName]:
+    """Return the services the session has connected, in SERVICE_ORDER."""
+    connections = data.get("connections", {})
+    return [service for service in SERVICE_ORDER if service in connections]
+
+
+def active_service_connected(data: SessionData) -> bool:
+    """Return whether the session's active service is one it has connected."""
+    return data.get("service") in connected_services(data)
+
+
+def upgrade_session_data(data: Any) -> SessionData:
+    """Return stored session data in today's shape, upgrading the older one-service shape.
+
+    Sessions saved before a session could connect several services kept one service's
+    credentials at the top level: access_token, refresh_token and expires for Spotify, or
+    user_token and storefront for Apple Music. One whose credentials are incomplete keeps only a
+    pending Spotify sign-in, if it had one, so it isn't connected. Data in today's shape, and an
+    anonymous session, come back unchanged. The upgrade isn't written back; the session's next
+    save stores today's shape.
+    """
+    service = data.get("service")
+    if service is None or "connections" in data:
+        # The store wrote it, from a SessionData.
+        return cast(SessionData, data)
+    upgraded: SessionData = {}
+    if "oauth" in data:
+        upgraded["oauth"] = data["oauth"]
+    if service == "spotify" and all(
+        key in data for key in ("access_token", "refresh_token", "expires")
+    ):
+        upgraded["service"] = "spotify"
+        upgraded["connections"] = {
+            "spotify": {
+                "access_token": data["access_token"],
+                "refresh_token": data["refresh_token"],
+                "expires": data["expires"],
+            }
+        }
+    elif service == "apple-music" and all(key in data for key in ("user_token", "storefront")):
+        upgraded["service"] = "apple-music"
+        upgraded["connections"] = {
+            "apple-music": {"user_token": data["user_token"], "storefront": data["storefront"]}
+        }
+    return upgraded
+
+
 class Store:
     """Sessions and publish operations in local SQLite, with session data encrypted at rest."""
 
@@ -286,7 +357,7 @@ class Store:
             return {
                 "id": row["id"],
                 "csrf": row["csrf"],
-                "data": json.loads(self.cipher.decrypt(row["data"].encode())),
+                "data": upgrade_session_data(json.loads(self.cipher.decrypt(row["data"].encode()))),
             }
         except Exception:
             return None

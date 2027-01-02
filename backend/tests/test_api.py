@@ -49,15 +49,35 @@ def csrf(client):
     }
 
 
+def spotify_data(access_token="SECRET_ACCESS", refresh_token="SECRET_REFRESH", expires=None):
+    """Session data connected to Spotify, whose access token lasts an hour unless expires says."""
+    return {
+        "service": "spotify",
+        "connections": {
+            "spotify": {
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "expires": time.time() + 3600 if expires is None else expires,
+            }
+        },
+    }
+
+
+def apple_data(user_token="apple", storefront="us"):
+    """Session data connected to Apple Music."""
+    return {
+        "service": "apple-music",
+        "connections": {"apple-music": {"user_token": user_token, "storefront": storefront}},
+    }
+
+
+def spotify_tokens(session):
+    """The Spotify connection in a session's data."""
+    return session["data"]["connections"]["spotify"]
+
+
 def connect(app, client):
-    raw, session = app.state.store.create(
-        {
-            "service": "spotify",
-            "access_token": "SECRET_ACCESS",
-            "refresh_token": "SECRET_REFRESH",
-            "expires": time.time() + 3600,
-        }
-    )
+    raw, session = app.state.store.create(spotify_data())
     client.cookies.set(COOKIE, raw)
     return session
 
@@ -119,7 +139,7 @@ def test_restart_flags_interrupted_publishes_and_leaves_finished_ones(tmp_path):
         encryption_key=Fernet.generate_key().decode(),
     )
     store = Store(settings)
-    _, session = store.create({"service": "spotify"})
+    _, session = store.create(spotify_data())
     operation_ids = {}
     for status in ("processing", "completed", "failed"):
         operation, _ = store.begin_operation(
@@ -511,7 +531,7 @@ def test_partial_publish_retains_checkpoint_without_replay(setup, service):
 def test_spotify_refresh_rotates_and_reuses_token(setup):
     app, client = setup
     session = connect(app, client)
-    session["data"]["expires"] = 0
+    spotify_tokens(session)["expires"] = 0
     app.state.store.save(session)
     refreshes = []
 
@@ -534,13 +554,13 @@ def test_spotify_refresh_rotates_and_reuses_token(setup):
     assert client.get("/api/albums/search?q=test").status_code == 200
     assert len(refreshes) == 1
     stored = app.state.store.get(client.cookies.get(COOKIE))
-    assert stored["data"]["refresh_token"] == "new-refresh"
+    assert spotify_tokens(stored)["refresh_token"] == "new-refresh"
 
 
 def test_cancelling_a_call_mid_refresh_still_saves_the_rotated_token_once(setup):
     app, client = setup
     session = connect(app, client)
-    session["data"]["expires"] = 0
+    spotify_tokens(session)["expires"] = 0
     app.state.store.save(session)
     providers = app.state.providers
     sent = []
@@ -578,14 +598,14 @@ def test_cancelling_a_call_mid_refresh_still_saves_the_rotated_token_once(setup)
     assert [request.url.host for request in sent] == ["accounts.spotify.com", "api.spotify.com"]
     assert sent[1].headers["authorization"] == "Bearer new-access"
     stored = app.state.store.get(client.cookies.get(COOKIE))
-    assert stored["data"]["refresh_token"] == "new-refresh"
-    assert stored["data"]["access_token"] == "new-access"
+    assert spotify_tokens(stored)["refresh_token"] == "new-refresh"
+    assert spotify_tokens(stored)["access_token"] == "new-access"
 
 
 def test_a_cancel_scope_stopping_a_call_mid_refresh_waits_without_spinning(setup, monkeypatch):
     app, client = setup
     session = connect(app, client)
-    session["data"]["expires"] = 0
+    spotify_tokens(session)["expires"] = 0
     app.state.store.save(session)
     providers = app.state.providers
     interrupted = 0
@@ -627,13 +647,13 @@ def test_a_cancel_scope_stopping_a_call_mid_refresh_waits_without_spinning(setup
     asyncio.run(cancel_mid_refresh())
     assert interrupted <= 1
     stored = app.state.store.get(client.cookies.get(COOKIE))
-    assert stored["data"]["refresh_token"] == "new-refresh"
+    assert spotify_tokens(stored)["refresh_token"] == "new-refresh"
 
 
 def test_a_refresh_that_fails_after_its_caller_was_cancelled_raises_the_cancellation(setup, caplog):
     app, client = setup
     session = connect(app, client)
-    session["data"]["expires"] = 0
+    spotify_tokens(session)["expires"] = 0
     app.state.store.save(session)
     providers = app.state.providers
 
@@ -657,14 +677,12 @@ def test_a_refresh_that_fails_after_its_caller_was_cancelled_raises_the_cancella
     gc.collect()
     assert "exception was never retrieved" not in caplog.text
     stored = app.state.store.get(client.cookies.get(COOKIE))
-    assert stored["data"]["refresh_token"] == "SECRET_REFRESH"
+    assert spotify_tokens(stored)["refresh_token"] == "SECRET_REFRESH"
 
 
 def test_apple_expired_authorization_requests_reconnect(setup):
     app, client = setup
-    raw, _ = app.state.store.create(
-        {"service": "apple-music", "user_token": "expired", "storefront": "us"}
-    )
+    raw, _ = app.state.store.create(apple_data("expired"))
     client.cookies.set(COOKIE, raw)
     app.state.providers.developer_token = lambda: "developer"
     app.state.providers.http = httpx.AsyncClient(
@@ -710,17 +728,7 @@ def test_catalog_mismatch_is_failed_before_write(setup):
 @pytest.mark.parametrize("service", ["spotify", "apple-music"])
 def test_album_tracks_include_next_page(setup, service):
     app, client = setup
-    raw, _ = app.state.store.create(
-        {
-            "service": service,
-            "access_token": "access",
-            "expires": time.time() + 3600,
-            "user_token": "apple",
-            "storefront": "us",
-        }
-    )
-    client.cookies.set(COOKIE, raw)
-    app.state.providers.developer_token = lambda: "developer"
+    connect_service(app, client, service)
     paths = []
 
     def upstream(request):
@@ -793,7 +801,7 @@ def test_album_tracks_include_next_page(setup, service):
 def test_spotify_expired_refresh_requests_reconnect_without_catalog_call(setup):
     app, client = setup
     session = connect(app, client)
-    session["data"]["expires"] = 0
+    spotify_tokens(session)["expires"] = 0
     app.state.store.save(session)
     calls = []
 
@@ -816,7 +824,7 @@ def test_refresh_failure_before_create_is_definitively_failed(setup):
     def upstream(request):
         calls.append((request.method, request.url.host))
         if request.method == "GET":
-            session["data"]["expires"] = 0
+            spotify_tokens(session)["expires"] = 0
             app.state.store.save(session)
             return httpx.Response(200, json={"id": "track1"})
         assert request.url.host == "accounts.spotify.com"
@@ -835,9 +843,7 @@ def test_refresh_failure_before_create_is_definitively_failed(setup):
 
 def test_apple_session_revoked_during_preflight_prevents_creation(setup):
     app, client = setup
-    raw, session = app.state.store.create(
-        {"service": "apple-music", "user_token": "apple", "storefront": "us"}
-    )
+    raw, session = app.state.store.create(apple_data())
     client.cookies.set(COOKIE, raw)
     app.state.providers.developer_token = lambda: "developer"
     calls = []
@@ -1037,24 +1043,14 @@ def apple_catalog(album_tracks=(), failure=None, **reply):
 
 def connect_service(app, client, service):
     """Connect a session to service, with unexpired tokens for either service."""
-    raw, _ = app.state.store.create(
-        {
-            "service": service,
-            "access_token": "access",
-            "refresh_token": "refresh",
-            "expires": time.time() + 3600,
-            "user_token": "apple",
-            "storefront": "us",
-        }
-    )
+    data = spotify_data("access", "refresh") if service == "spotify" else apple_data()
+    raw, _ = app.state.store.create(data)
     client.cookies.set(COOKIE, raw)
     app.state.providers.developer_token = lambda: "developer"
 
 
 def connect_apple(app, client):
-    raw, _ = app.state.store.create(
-        {"service": "apple-music", "user_token": "u", "storefront": "us"}
-    )
+    raw, _ = app.state.store.create(apple_data("u"))
     client.cookies.set(COOKIE, raw)
     app.state.providers.developer_token = lambda: "developer"
 
@@ -1671,6 +1667,231 @@ def test_apple_connection_creates_a_session_with_the_server_token(tmp_path):
         session = client.get("/api/session")
         assert session.json()["service"] == "apple-music"
         assert "music-user-token" not in session.text
+
+
+def both_data(service):
+    """Session data connected to both services, with service active."""
+    connections = {**spotify_data("access", "refresh")["connections"]}
+    connections.update(apple_data("apple", "gb")["connections"])
+    return {"service": service, "connections": connections}
+
+
+@pytest.mark.parametrize(
+    "saved, upgraded",
+    [
+        (
+            {"service": "spotify", "access_token": "a", "refresh_token": "r", "expires": 9e9},
+            {
+                "service": "spotify",
+                "connections": {
+                    "spotify": {"access_token": "a", "refresh_token": "r", "expires": 9e9}
+                },
+            },
+        ),
+        (
+            {"service": "apple-music", "user_token": "u", "storefront": "gb"},
+            {
+                "service": "apple-music",
+                "connections": {"apple-music": {"user_token": "u", "storefront": "gb"}},
+            },
+        ),
+    ],
+    ids=["spotify", "apple-music"],
+)
+def test_a_session_saved_with_one_services_credentials_loads_connected(setup, saved, upgraded):
+    app, client = setup
+    # Sessions saved before a session could hold several services kept them at the top level.
+    raw, _ = app.state.store.create(saved)
+    client.cookies.set(COOKIE, raw)
+    assert app.state.store.get(raw)["data"] == upgraded
+    session = client.get("/api/session").json()
+    assert session["authenticated"] is True
+    assert session["service"] == saved["service"]
+    assert session["connected"] == [saved["service"]]
+
+
+def test_a_saved_session_with_incomplete_credentials_isnt_connected(setup):
+    app, client = setup
+    oauth = {"state": "s", "verifier": "v", "expires": 9e9}
+    raw, _ = app.state.store.create({"service": "spotify", "access_token": "a", "oauth": oauth})
+    client.cookies.set(COOKIE, raw)
+    assert app.state.store.get(raw)["data"] == {"oauth": oauth}
+    session = client.get("/api/session").json()
+    assert session["authenticated"] is False
+    assert session["connected"] == []
+    assert client.get("/api/albums/search?q=test").status_code == 401
+
+
+def test_a_session_whose_active_service_isnt_connected_is_unauthenticated(setup):
+    app, client = setup
+    raw, _ = app.state.store.create(
+        {"service": "apple-music", "connections": spotify_data()["connections"]}
+    )
+    client.cookies.set(COOKIE, raw)
+    session = client.get("/api/session").json()
+    assert session["authenticated"] is False
+    assert session["connected"] == ["spotify"]
+    response = client.get("/api/albums/search?q=test")
+    assert response.status_code == 401
+    assert response.json()["code"] == "unauthenticated"
+
+
+def test_connecting_apple_music_keeps_spotify_and_makes_apple_music_active(tmp_path):
+    settings, _ = apple_settings(tmp_path)
+    with TestClient(create_app(settings)) as client:
+        raw, _ = client.app.state.store.create(spotify_data())
+        client.cookies.set(COOKIE, raw)
+        client.app.state.providers.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json={"data": [{"id": "gb"}]})
+            )
+        )
+        response = client.post(
+            "/api/auth/apple/session",
+            json={"musicUserToken": "music-user-token-123456"},
+            headers=csrf(client),
+        )
+        assert response.status_code == 200
+        client.cookies.clear()
+        client.cookies.set(COOKIE, response.cookies[COOKIE])
+        stored = client.app.state.store.get(response.cookies[COOKIE])["data"]
+        assert stored["service"] == "apple-music"
+        assert stored["connections"]["apple-music"]["storefront"] == "gb"
+        assert stored["connections"]["spotify"]["refresh_token"] == "SECRET_REFRESH"
+        session = client.get("/api/session").json()
+        assert session["service"] == "apple-music"
+        assert session["connected"] == ["spotify", "apple-music"]
+        assert client.app.state.store.get(raw) is None
+
+
+def test_connecting_spotify_keeps_apple_music_and_makes_spotify_active(setup):
+    app, client = setup
+    raw, _ = app.state.store.create(apple_data("apple", "gb"))
+    client.cookies.set(COOKIE, raw)
+    state = start_spotify_login(app, client)
+    app.state.providers.http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                json={"access_token": "new", "refresh_token": "new-refresh", "expires_in": 3600},
+            )
+        )
+    )
+    response = client.get(
+        "/api/auth/spotify/callback",
+        params={"state": state, "code": "auth-code"},
+        follow_redirects=False,
+    )
+    assert response.headers["location"] == ORIGIN + "/?connected=spotify"
+    client.cookies.clear()
+    client.cookies.set(COOKIE, response.cookies[COOKIE])
+    stored = app.state.store.get(response.cookies[COOKIE])["data"]
+    assert stored["service"] == "spotify"
+    assert stored["connections"]["spotify"]["refresh_token"] == "new-refresh"
+    assert stored["connections"]["apple-music"] == {"user_token": "apple", "storefront": "gb"}
+    session = client.get("/api/session").json()
+    assert session["service"] == "spotify"
+    assert session["connected"] == ["spotify", "apple-music"]
+
+
+def test_disconnecting_clears_every_connected_service(setup):
+    app, client = setup
+    raw, _ = app.state.store.create(both_data("spotify"))
+    client.cookies.set(COOKIE, raw)
+    assert client.delete("/api/session", headers=csrf(client)).status_code == 200
+    assert app.state.store.get(raw) is None
+    session = client.get("/api/session").json()
+    assert session["authenticated"] is False
+    assert session["connected"] == []
+
+
+@pytest.mark.parametrize("service", ["spotify", "apple-music"])
+def test_catalog_requests_use_the_active_services_credentials(setup, service):
+    app, client = setup
+    raw, _ = app.state.store.create(both_data(service))
+    client.cookies.set(COOKIE, raw)
+    app.state.providers.developer_token = lambda: "developer"
+    seen = []
+
+    def upstream(request):
+        seen.append(request)
+        if service == "spotify":
+            return httpx.Response(200, json={"albums": {"items": []}})
+        return httpx.Response(200, json={"results": {}})
+
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    assert client.get("/api/albums/search?q=test").status_code == 200
+    if service == "spotify":
+        assert seen[0].url.host == "api.spotify.com"
+        assert seen[0].headers["authorization"] == "Bearer access"
+    else:
+        assert seen[0].url.host == "api.music.apple.com"
+        assert seen[0].url.path == "/v1/catalog/gb/search"
+        assert seen[0].headers["music-user-token"] == "apple"
+
+
+@pytest.mark.parametrize("service", ["spotify", "apple-music"])
+def test_publishing_checks_tracks_with_the_active_service(setup, service):
+    app, client = setup
+    raw, _ = app.state.store.create(both_data(service))
+    client.cookies.set(COOKIE, raw)
+    app.state.providers.developer_token = lambda: "developer"
+    seen = []
+
+    def upstream(request):
+        seen.append(request)
+        # Neither service still offers the track, so the publish fails before any write.
+        if service == "spotify":
+            return httpx.Response(200, json={"id": "other-track"})
+        return httpx.Response(200, json={"data": []})
+
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    response = client.post(
+        "/api/playlists",
+        json={"name": "Test", "trackIds": ["track1"]},
+        headers={**csrf(client), "Idempotency-Key": "active-service-key"},
+    )
+    assert response.json()["code"] == "unavailable_track"
+    assert [request.method for request in seen] == ["GET"]
+    if service == "spotify":
+        assert seen[0].url.host == "api.spotify.com"
+        assert seen[0].headers["authorization"] == "Bearer access"
+    else:
+        assert seen[0].url.path == "/v1/catalog/gb/songs"
+        assert seen[0].headers["music-user-token"] == "apple"
+
+
+def test_a_spotify_refresh_keeps_a_connection_saved_while_it_was_in_flight(setup):
+    app, client = setup
+    session = connect(app, client)
+    spotify_tokens(session)["expires"] = 0
+    app.state.store.save(session)
+
+    def upstream(request):
+        if request.url.host == "accounts.spotify.com":
+            # Another request saves the session while the refresh waits for Spotify.
+            meanwhile = app.state.store.get_by_id(session["id"])
+            meanwhile["data"]["connections"].update(apple_data()["connections"])
+            app.state.store.save(meanwhile)
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "new-access",
+                    "refresh_token": "new-refresh",
+                    "expires_in": 3600,
+                },
+            )
+        assert request.headers["authorization"] == "Bearer new-access"
+        return httpx.Response(200, json={"albums": {"items": []}})
+
+    app.state.providers.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    assert client.get("/api/albums/search?q=test").status_code == 200
+    stored = app.state.store.get(client.cookies.get(COOKIE))
+    assert spotify_tokens(stored)["refresh_token"] == "new-refresh"
+    assert stored["data"]["connections"]["apple-music"] == {
+        "user_token": "apple",
+        "storefront": "us",
+    }
 
 
 def cover_photo():
@@ -2666,9 +2887,7 @@ def test_a_description_abandoned_during_the_model_call_looks_nothing_up(recognit
 def test_an_expired_connection_fails_the_whole_description(recognition):
     client, model = recognition
     model.reply = PROPOSALS
-    raw, _ = client.app.state.store.create(
-        {"service": "apple-music", "user_token": "expired", "storefront": "us"}
-    )
+    raw, _ = client.app.state.store.create(apple_data("expired"))
     client.cookies.set(COOKIE, raw)
     client.app.state.providers.developer_token = lambda: "developer"
     client.app.state.providers.http = httpx.AsyncClient(
@@ -2682,9 +2901,7 @@ def test_an_expired_connection_fails_the_whole_description(recognition):
 def test_apple_music_songs_resolve_from_the_storefront_catalog(recognition):
     client, model = recognition
     model.reply = '{"songs": [{"artist": "The Beatles", "title": "Hey Jude"}]}'
-    raw, _ = client.app.state.store.create(
-        {"service": "apple-music", "user_token": "user", "storefront": "gb"}
-    )
+    raw, _ = client.app.state.store.create(apple_data("user", "gb"))
     client.cookies.set(COOKIE, raw)
     client.app.state.providers.developer_token = lambda: "developer"
     requests = []
