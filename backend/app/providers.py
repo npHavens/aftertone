@@ -6,7 +6,8 @@ import asyncio
 import logging
 import re
 import time
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, TypedDict, TypeVar
@@ -77,6 +78,8 @@ PREFLIGHT_FAILED = (
 
 # A JSON object from Spotify or Apple Music. Only the fields the adapters read are relied on.
 ProviderJSON = dict[str, Any]
+# What reading a response that isn't shaped as the adapters expect raises, such as a missing key.
+MALFORMED_CATALOG_ERRORS = (KeyError, IndexError, TypeError, AttributeError)
 Result = TypeVar("Result")
 
 
@@ -121,8 +124,17 @@ def unavailable_track() -> Problem:
 
 
 def invalid_response() -> Problem:
-    """Return the error for a music service response that isn't a JSON object."""
+    """Return the error for a music service response that isn't shaped as expected."""
     return Problem("provider_error", "The music service returned an invalid response.", 502)
+
+
+@contextmanager
+def reading_response() -> Iterator[None]:
+    """Report a response the block can't read as provider_error, instead of a server error."""
+    try:
+        yield
+    except MALFORMED_CATALOG_ERRORS as error:
+        raise invalid_response() from error
 
 
 async def finish_even_if_cancelled(work: Coroutine[Any, Any, Result]) -> Result:
@@ -507,7 +519,8 @@ class Providers:
                 "/search",
                 params={"q": q, "type": "album", "limit": 10, "offset": offset},
             )
-            items = result.get("albums", {}).get("items", [])
+            with reading_response():
+                items = result.get("albums", {}).get("items", [])
         else:
             result = await self.request(
                 session,
@@ -515,8 +528,10 @@ class Providers:
                 "/v1/catalog/" + session["data"]["storefront"] + "/search",
                 params={"term": q, "types": "albums", "limit": 10, "offset": offset},
             )
-            items = result.get("results", {}).get("albums", {}).get("data", [])
-        return [self.album_shape(item, service) for item in items]
+            with reading_response():
+                items = result.get("results", {}).get("albums", {}).get("data", [])
+        with reading_response():
+            return [self.album_shape(item, service) for item in items]
 
     async def search_tracks(
         self,
@@ -544,7 +559,8 @@ class Providers:
                 params={"q": q, "type": "track", "limit": limit},
                 timeout=timeout,
             )
-            items = result.get("tracks", {}).get("items", [])
+            with reading_response():
+                items = result.get("tracks", {}).get("items", [])
         else:
             result = await self.request(
                 session,
@@ -553,9 +569,11 @@ class Providers:
                 params={"term": q, "types": "songs", "limit": limit},
                 timeout=timeout,
             )
-            items = result.get("results", {}).get("songs", {}).get("data", [])
-        playable = [item for item in items if self.playable_track(item, service)]
-        return [self.track_shape(item, service) for item in playable]
+            with reading_response():
+                items = result.get("results", {}).get("songs", {}).get("data", [])
+        with reading_response():
+            playable = [item for item in items if self.playable_track(item, service)]
+            return [self.track_shape(item, service) for item in playable]
 
     async def find_track(
         self, session: Session, artist: str, title: str, timeout: float
@@ -589,7 +607,8 @@ class Providers:
             item = await self.request(
                 session, "GET", "/albums/" + album_id, params={"market": "from_token"}
             )
-            page = item["tracks"]
+            with reading_response():
+                page = item["tracks"]
         else:
             result = await self.request(
                 session,
@@ -598,24 +617,30 @@ class Providers:
             )
             if not result.get("data"):
                 raise Problem("catalog_miss", "Album unavailable in your storefront.", 404)
-            item = result["data"][0]
-            page = item["relationships"]["tracks"]
-        album = self.album_shape(item, service)
+            with reading_response():
+                item = result["data"][0]
+                page = item["relationships"]["tracks"]
+        with reading_response():
+            album = self.album_shape(item, service)
         # Spotify tracks it said are playable in the user's market, as preflight would. A page
         # without is_playable, such as one whose next URL dropped the market, verifies nothing.
         # Apple Music tracks are never recorded: its preflight checks APPLE_SONG_BATCH tracks per
         # request, so a playlist of a few hundred costs one or two requests anyway.
         verified: list[str] = []
         for _ in range(100):
-            for track in page.get("items" if service == "spotify" else "data", []):
-                if self.playable_track(track, service):
-                    album["tracks"].append(self.track_shape(track, service))
-                    if service == "spotify" and track.get("is_playable") is True:
-                        verified.append(track["id"])
-            if not page.get("next"):
+            with reading_response():
+                for track in page.get("items" if service == "spotify" else "data", []):
+                    if self.playable_track(track, service):
+                        album["tracks"].append(self.track_shape(track, service))
+                        if service == "spotify" and track.get("is_playable") is True:
+                            verified.append(track["id"])
+                next_page = page.get("next")
+            if not next_page:
                 self.verified.remember(session["id"], verified)
                 return album
-            page = await self.request(session, "GET", page["next"])
+            if not isinstance(next_page, str):
+                raise invalid_response()
+            page = await self.request(session, "GET", next_page)
         raise Problem("provider_error", "Album track pagination exceeded the safety limit.", 502)
 
     async def validate_spotify_tracks(self, session: Session, ids: list[str]) -> None:

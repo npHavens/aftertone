@@ -25,7 +25,13 @@ from pydantic import BaseModel, Field, StringConstraints
 from starlette.middleware.base import RequestResponseEndpoint
 
 from .core import Operation, Problem, PublishPayload, RateLimiter, Session, Settings, Store
-from .providers import ProviderAlbum, Providers, ProviderTrack
+from .providers import (
+    MALFORMED_CATALOG_ERRORS,
+    ProviderAlbum,
+    Providers,
+    ProviderTrack,
+    reading_response,
+)
 
 if TYPE_CHECKING:
     # For type checking only. At runtime the SDK is imported when recognition first runs.
@@ -77,8 +83,6 @@ RATE_LIMIT_PAUSES = (5, 10, 20)
 # hours Spotify asks for once an app's quota is used up, stops the lookups at once, and the
 # user is told how long the service asked them to wait.
 LONGEST_RATE_LIMIT_WAIT_SECONDS = 30
-# What a catalog response that isn't shaped as expected raises while it's read.
-MALFORMED_CATALOG_ERRORS = (KeyError, IndexError, TypeError, AttributeError)
 
 ModelReply = TypeVar("ModelReply", bound=BaseModel)
 
@@ -536,11 +540,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise Problem(
                 "provider_authorization", "Apple Music could not determine your storefront.", 401
             )
+        with reading_response():
+            storefront = result["data"][0]["id"]
         raw, new = store.create(
             {
                 "service": "apple-music",
                 "user_token": grant.musicUserToken,
-                "storefront": result["data"][0]["id"],
+                "storefront": storefront,
             }
         )
         store.delete(session["id"])
@@ -660,8 +666,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if error.code in RECONNECT_CODES:
                 raise
             return None
-        except MALFORMED_CATALOG_ERRORS:
-            return None
 
     @app.post("/api/recognize", response_model=None)
     async def recognize(request: Request, file: Annotated[UploadFile, File()]) -> RecognitionResult:
@@ -748,7 +752,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ) -> DescribedSong:
             # A failed lookup leaves only its song unchecked, like a failed catalog search
             # after recognition. Authorization failures are raised, because every lookup would
-            # fail the same way.
+            # fail the same way. A malformed response is already a Problem, but a track whose
+            # title or artist isn't text still fails the match with a MALFORMED_CATALOG_ERRORS.
             proposal: ProposedSong = {"artist": song.artist, "title": song.title}
             if isinstance(result, Problem) and result.code in RECONNECT_CODES:
                 raise result

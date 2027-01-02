@@ -2784,6 +2784,79 @@ def test_album_offers_only_tracks_playable_in_the_users_market(setup, service):
         assert markets == ["from_token"]
 
 
+def connect_catalog(app, client, service, body):
+    """Connect a session to service, whose catalog answers every request with body."""
+    raw, _ = app.state.store.create(
+        {
+            "service": service,
+            "access_token": "access",
+            "refresh_token": "refresh",
+            "expires": time.time() + 3600,
+            "user_token": "apple",
+            "storefront": "us",
+        }
+    )
+    client.cookies.set(COOKIE, raw)
+    app.state.providers.developer_token = lambda: "developer"
+    app.state.providers.http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body))
+    )
+
+
+@pytest.mark.parametrize(
+    "service, path, body",
+    [
+        ("spotify", "/api/albums/album1", {"id": "album1", "name": "Nevermind"}),
+        ("spotify", "/api/albums/album1", {"id": "album1", "tracks": {"items": []}}),
+        ("spotify", "/api/albums/album1", {"id": "album1", "name": "N", "tracks": {"items": [7]}}),
+        ("spotify", "/api/albums/album1", {"id": "album1", "name": "N", "tracks": {"next": 7}}),
+        ("apple-music", "/api/albums/album1", {"data": [{"id": "album1"}]}),
+        ("apple-music", "/api/albums/album1", {"data": {"id": "album1"}}),
+        ("spotify", "/api/albums/search?q=nevermind", {"albums": [{"id": "album1"}]}),
+        ("apple-music", "/api/albums/search?q=nevermind", {"results": {"albums": {"data": [{}]}}}),
+        ("spotify", "/api/tracks/search?q=teen+spirit", {"tracks": {"items": [{"name": "x"}]}}),
+        ("apple-music", "/api/tracks/search?q=teen+spirit", {"results": {"songs": "none"}}),
+    ],
+    ids=[
+        "album-without-tracks",
+        "album-without-name",
+        "album-track-not-an-object",
+        "album-next-page-not-a-url",
+        "apple-album-without-relationships",
+        "apple-album-data-not-a-list",
+        "album-search-albums-not-an-object",
+        "apple-album-search-result-without-attributes",
+        "song-search-result-without-id",
+        "apple-song-search-songs-not-an-object",
+    ],
+)
+def test_a_catalog_response_missing_what_it_should_hold_is_a_provider_error(
+    setup, service, path, body
+):
+    app, client = setup
+    connect_catalog(app, client, service, body)
+    response = client.get(path)
+    assert response.status_code == 502
+    assert response.json()["code"] == "provider_error"
+
+
+def test_a_storefront_reply_without_an_id_is_a_provider_error(tmp_path):
+    settings, _ = apple_settings(tmp_path)
+    with TestClient(create_app(settings)) as client:
+        client.get("/api/session")
+        client.app.state.providers.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"data": [{}]}))
+        )
+        response = client.post(
+            "/api/auth/apple/session",
+            json={"musicUserToken": "music-user-token-123456"},
+            headers=csrf(client),
+        )
+        assert response.status_code == 502
+        assert response.json()["code"] == "provider_error"
+        assert client.get("/api/session").json()["authenticated"] is False
+
+
 def test_catalog_search_failure_keeps_the_identification_for_review(recognition):
     client, model = recognition
     model.reply = IDENTIFIED
