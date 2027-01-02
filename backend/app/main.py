@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from starlette.middleware.base import RequestResponseEndpoint
 
 from .core import Operation, Problem, PublishPayload, RateLimiter, Session, Settings, Store
+from .meaning import MalformedNotes, MeaningNotes, meaning_prompt, notes_from_response
 from .providers import (
     MALFORMED_CATALOG_ERRORS,
     ProviderAlbum,
@@ -59,7 +60,10 @@ GEMINI_TIME_LIMIT_SECONDS = 70
 GEMINI_FAILURES = {
     "recognition": "Vertex recognition failed. Check ADC, model access and configuration.",
     "description": "Vertex couldn't suggest songs. Check ADC, model access and configuration.",
+    "meaning": "Vertex couldn't find liner notes. Check ADC, model access and configuration.",
 }
+# What each Gemini call is for. Problem codes start with it, such as meaning_unavailable.
+GeminiPurpose = Literal["recognition", "description", "meaning"]
 # The playlist sizes a user can ask a description for. The frontend's describedSizes in
 # components/describe/DescribeForm.tsx mirrors them; change both together.
 DescribedSize = Literal[15, 25, 50]
@@ -118,6 +122,13 @@ class Description(BaseModel):
     size: DescribedSize = 15
 
 
+class SongQuery(BaseModel):
+    """The song the user typed for liner notes, and its artist if they know it."""
+
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    artist: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] = ""
+
+
 class SongProposal(BaseModel):
     """A song Gemini proposes for a description; the user still confirms it."""
 
@@ -167,6 +178,26 @@ class DescribeResult(TypedDict):
     missed: list[DescribedSong]
     rateLimited: bool
     retryAfter: float | None
+
+
+class ListenLink(TypedDict):
+    """Whether the user's music service has the song liner notes found.
+
+    status is found with the matching track, not_found when the catalog had no matching song,
+    or unchecked when the lookup failed or the song's artist isn't known.
+    """
+
+    status: Literal["found", "not_found", "unchecked"]
+    track: ProviderTrack | None
+
+
+class SongMeaningResult(MeaningNotes):
+    """Liner notes for a song, and where to listen to it; listen is None without a song.
+
+    The frontend's SongMeaning in types/index.ts mirrors it; change both together.
+    """
+
+    listen: ListenLink | None
 
 
 class TrackSearchResult(TypedDict):
@@ -573,26 +604,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         throttle(session, "album", 30)
         return await providers.album(session, album_id)
 
-    def cancelled(purpose: Literal["recognition", "description"]) -> Problem:
+    def cancelled(purpose: GeminiPurpose) -> Problem:
         return Problem("cancelled", purpose.capitalize() + " was cancelled.", 499)
 
-    async def ask_gemini(
+    async def call_gemini(
         request: Request,
         started: float,
-        purpose: Literal["recognition", "description"],
+        purpose: GeminiPurpose,
         contents: list[genai.types.PartUnion],
-        reply: type[ModelReply],
-    ) -> ModelReply:
-        """Ask Gemini for a JSON reply of this shape, retrying while Vertex is busy.
+        config: genai.types.GenerateContentConfig,
+    ) -> genai.types.GenerateContentResponse:
+        """Send one Gemini request with this config, retrying while Vertex is busy.
 
-        A busy model ends as purpose + "_busy" (503) and any other failure, including a reply
-        that doesn't fit the shape, as purpose + "_unavailable" (502); both are retryable.
+        A busy model ends as purpose + "_busy" (503) and any other failure as
+        purpose + "_unavailable" (502); both are retryable.
         """
-        from google.genai import errors, types
+        from google.genai import errors
 
-        config = types.GenerateContentConfig(
-            response_mime_type="application/json", response_schema=reply
-        )
         attempt_delays = (0, *GEMINI_RETRY_DELAYS)
         vertex_busy_error = None
         for attempt, attempt_delay in enumerate(attempt_delays):
@@ -606,11 +634,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if await request.is_disconnected():
                     raise cancelled(purpose)
                 try:
-                    response = await gemini_client().aio.models.generate_content(
+                    return await gemini_client().aio.models.generate_content(
                         model=settings.model, contents=contents, config=config
                     )
-                    # A reply with no text, such as a blocked one, fails like invalid JSON.
-                    return reply.model_validate_json(response.text or "")
                 except errors.APIError as error:
                     if error.code not in VERTEX_BUSY_CODES:
                         logger.error(
@@ -640,6 +666,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         raise Problem(
             purpose + "_busy", "Gemini is busy right now. Try again in a moment.", 503, True
         ) from vertex_busy_error
+
+    async def ask_gemini(
+        request: Request,
+        started: float,
+        purpose: GeminiPurpose,
+        contents: list[genai.types.PartUnion],
+        reply: type[ModelReply],
+    ) -> ModelReply:
+        """Ask Gemini for a JSON reply of this shape, retrying while Vertex is busy.
+
+        Fails as call_gemini() does, and a reply that doesn't fit the shape fails as
+        purpose + "_unavailable" (502), retryable.
+        """
+        from google.genai import types
+
+        config = types.GenerateContentConfig(
+            response_mime_type="application/json", response_schema=reply
+        )
+        response = await call_gemini(request, started, purpose, contents, config)
+        try:
+            # A reply with no text, such as a blocked one, fails like invalid JSON.
+            return reply.model_validate_json(response.text or "")
+        except Exception as error:
+            raise Problem(purpose + "_unavailable", GEMINI_FAILURES[purpose], 502, True) from error
 
     def require_gemini() -> None:
         if not settings.capabilities()["recognition"]:
@@ -935,6 +985,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         proposals = await ask_gemini(request, started, "description", [prompt], SongProposals)
         songs = [song for song in proposals.songs if song.artist.strip() and song.title.strip()]
         return await resolve_songs(request, started, session, songs[:count], body.size)
+
+    async def listen_link(session: Session, artist: str, title: str) -> ListenLink:
+        """Look up the song liner notes found, so the page can link to it.
+
+        Only Gemini's identification reaches the catalog; nothing from the catalog goes back to
+        Gemini. A failed lookup leaves the song unchecked instead of failing the notes.
+        """
+        if not artist:
+            return {"status": "unchecked", "track": None}
+        try:
+            track = await providers.find_track(session, artist, title, SONG_LOOKUP_TIMEOUT_SECONDS)
+        except (Problem, TimeoutError, *MALFORMED_CATALOG_ERRORS) as error:
+            logger.warning("Liner notes couldn't check the catalog: %s", failure_reason(error))
+            return {"status": "unchecked", "track": None}
+        if track is None:
+            return {"status": "not_found", "track": None}
+        return {"status": "found", "track": track}
+
+    @app.post("/api/song-meaning", response_model=None)
+    async def song_meaning(request: Request, body: SongQuery) -> SongMeaningResult:
+        started = time.monotonic()
+        session = session_for(request)
+        require_gemini()
+        throttle(session, "meaning", 10)
+        from google.genai import types
+
+        config = types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())])
+        prompt = meaning_prompt(body.title, body.artist)
+        response = await call_gemini(request, started, "meaning", [prompt], config)
+        try:
+            notes = notes_from_response(response)
+        except MalformedNotes as error:
+            logger.warning("Gemini's liner notes had neither a SONG nor a NOT_FOUND line.")
+            raise Problem("meaning_unavailable", GEMINI_FAILURES["meaning"], 502, True) from error
+        if notes["unsourced"]:
+            logger.info("Liner notes left out %d unsourced findings.", notes["unsourced"])
+        if await request.is_disconnected():
+            raise cancelled("meaning")
+        song = notes["song"]
+        listen = await listen_link(session, song["artist"], song["title"]) if song else None
+        return {**notes, "listen": listen}
 
     @app.post("/api/playlists", response_model=None)
     async def publish(request: Request, draft: Playlist) -> Operation:
