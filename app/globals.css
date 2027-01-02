@@ -108,6 +108,22 @@ button {
   border-left: 1px solid var(--ink);
   padding-left: 20px;
 }
+.site-nav {
+  display: flex;
+  gap: 18px;
+  font-size: 12px;
+  font-weight: bold;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+}
+.site-nav a {
+  text-underline-offset: 5px;
+  padding: 12px 0;
+}
+.site-nav a[aria-current='page'] {
+  color: var(--orange);
+  text-decoration-thickness: 3px;
+}
 .connection-indicator {
   margin-left: auto;
   display: flex;
@@ -865,6 +881,97 @@ summary {
   margin-left: auto;
   font-size: 11px;
 }
+.liner-notes {
+  max-width: 860px;
+  padding-bottom: 60px;
+}
+.liner-intro {
+  padding: 50px 0 36px;
+}
+.liner-intro h1 {
+  font-size: clamp(60px, 6vw, 88px);
+  margin-top: 10px;
+}
+.liner-panel,
+.liner-result {
+  padding: 25px;
+}
+.liner-result {
+  margin-top: 24px;
+  box-shadow: 5px 5px 0 var(--ink);
+}
+.liner-form {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  align-items: end;
+  gap: 14px;
+  margin-top: 18px;
+}
+.liner-form input {
+  margin-top: 6px;
+}
+.optional {
+  font-weight: normal;
+  color: var(--muted);
+}
+.liner-connect {
+  margin-top: 14px;
+}
+.liner-connect p {
+  margin-bottom: 16px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.liner-status {
+  margin-top: 14px;
+  font-size: 13px;
+}
+.liner-result h2 small {
+  display: block;
+  margin-top: 6px;
+  font:
+    bold 14px Arial,
+    Helvetica,
+    sans-serif;
+  color: var(--muted);
+}
+.liner-result h3 {
+  font-size: 24px;
+  margin-bottom: 8px;
+}
+.liner-summary,
+.finding-group {
+  margin-top: 24px;
+  border-top: 2px solid var(--ink);
+  padding-top: 16px;
+}
+.liner-summary > p:first-of-type {
+  font-size: 16px;
+  line-height: 1.6;
+}
+.findings,
+.source-list {
+  margin: 0;
+  padding-left: 22px;
+}
+.findings li,
+.source-list li {
+  margin: 8px 0;
+  line-height: 1.6;
+}
+.source-mark a {
+  display: inline-block;
+  min-width: 22px;
+  padding: 0 3px;
+  margin-left: 2px;
+  color: var(--deep);
+  font-weight: bold;
+  text-align: center;
+}
+.source-list small {
+  margin-left: 8px;
+  color: var(--muted);
+}
 .skip-link {
   position: absolute;
   left: 12px;
@@ -925,6 +1032,13 @@ summary {
   }
   .header-note {
     display: none;
+  }
+  .site-nav {
+    gap: 12px;
+    font-size: 10px;
+  }
+  .liner-form {
+    grid-template-columns: 1fr;
   }
   .connection-indicator {
     font-size: 10px;

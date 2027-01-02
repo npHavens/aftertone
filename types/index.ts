@@ -95,6 +95,21 @@ export interface DescribeResult {
   retryAfter: number | null;
 }
 
+// Mirrors SongMeaningResult in backend/app/main.py and the TypedDicts in backend/app/meaning.py;
+// change them together. Every finding cites at least one source, numbered by source id.
+// unsourced counts the findings left out because no source backed them.
+export interface SongMeaning {
+  song: { title: string; artist: string } | null;
+  summary: string | null;
+  findings: { kind: 'artist' | 'annotation' | 'other'; text: string; sources: number[] }[];
+  sources: { id: number; title: string; domain: string | null; url: string }[];
+  unsourced: number;
+  listen:
+    | { status: 'found'; track: ProviderTrack }
+    | { status: 'not_found' | 'unchecked'; track: null }
+    | null;
+}
+
 // A described song in the playlist being reviewed. The user can find a track or remove it.
 export type DraftSong = DescribedSong & { id: string };
 

@@ -13,7 +13,7 @@ const routes: Record<string, RegExp[]> = {
     /^tracks\/search$/,
     /^playlist-operations\/[A-Za-z0-9_-]+$/,
   ],
-  POST: [/^auth\/apple\/session$/, /^recognize$/, /^describe$/, /^playlists$/],
+  POST: [/^auth\/apple\/session$/, /^recognize$/, /^describe$/, /^song-meaning$/, /^playlists$/],
   DELETE: [/^session$/],
 };
 

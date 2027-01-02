@@ -1,7 +1,7 @@
 'use client';
 import Script from 'next/script';
-import Link from 'next/link';
 import { Hero } from '@/components/layout/Hero';
+import { SiteHeader } from '@/components/layout/SiteHeader';
 import { ConnectionReturnNotice } from '@/components/auth/ConnectionReturnNotice';
 import { ReviewAlbum } from '@/components/album/ReviewAlbum';
 import { DescribeForm } from '@/components/describe/DescribeForm';
@@ -304,16 +304,12 @@ export default function Home() {
       <a className="skip-link" href="#workspace">
         Skip to playlist builder
       </a>
-      <header className="site-header">
-        <Link className="wordmark" href="/" aria-label="Aftertone home">
-          aftertone<span className="wordmark-dot">▦</span>
-        </Link>
-        <span className="header-note">Good music. Second life.</span>
+      <SiteHeader current="playlists">
         <span className="connection-indicator">
           <span className={session?.authenticated ? 'status-light connected' : 'status-light'} />
           {session?.authenticated ? `${service} connected` : 'Your personal mixtape maker'}
         </span>
-      </header>
+      </SiteHeader>
       <main id="workspace">
         <ConnectionReturnNotice connected={!!session?.authenticated} />
         <Hero />

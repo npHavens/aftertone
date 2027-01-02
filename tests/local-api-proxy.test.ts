@@ -96,6 +96,39 @@ test('forwards describe a playlist and song search, and only with their methods'
   ]);
 });
 
+test('forwards liner notes only as a POST with its CSRF token', async () => {
+  const forwarded: string[] = [];
+
+  const upstream = (async (url, init) => {
+    const headers = new Headers(init?.headers);
+    forwarded.push(`${init?.method} ${url}`);
+    assert.equal(headers.get('x-csrf-token'), 'csrf');
+
+    assert.equal(
+      new TextDecoder().decode(init?.body as Uint8Array),
+      '{"title":"Harvest Moon","artist":"Neil Young"}',
+    );
+
+    return Response.json({ song: null });
+  }) as typeof fetch;
+
+  const notes = new Request('http://127.0.0.1:3000/api/song-meaning', {
+    method: 'POST',
+    body: '{"title":"Harvest Moon","artist":"Neil Young"}',
+    headers: { 'content-type': 'application/json', 'x-csrf-token': 'csrf' },
+  });
+
+  assert.equal((await proxyLocalApi(notes, ['song-meaning'], undefined, upstream)).status, 200);
+  const wrongMethod = new Request('http://127.0.0.1:3000/api/song-meaning');
+
+  assert.equal(
+    (await proxyLocalApi(wrongMethod, ['song-meaning'], undefined, upstream)).status,
+    404,
+  );
+
+  assert.deepEqual(forwarded, ['POST http://127.0.0.1:8000/api/song-meaning']);
+});
+
 test('reports backend downtime as a retryable setup state', async () => {
   const upstream = (async () => {
     throw new Error('connection refused');
