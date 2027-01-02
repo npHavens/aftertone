@@ -231,6 +231,8 @@ If you gave your own account access with `--member=user:`, remove that before ch
 
 Then, with the allowlisted Gmail account on a phone: scan an album photo, describe a playlist, and publish one playlist each on Spotify and Apple Music.
 
+If Liner notes is deployed, look up one song there too. It uses Gemini with Google Search, and Google's docs don't say whether the backend's narrow Vertex role covers that. If it fails and the log shows Vertex's `403`, grant the broader role named in step 3.
+
 When something fails, the logs never contain tokens:
 
 ```sh
@@ -329,3 +331,5 @@ Estimated from Google's `us-central1` list prices on 2027-01-01, for a handful o
 | Gemini on Vertex    | Per token, the same as running locally                                          | Depends on use   |
 
 Cloud Run's free 180,000 vCPU-seconds a month cover about 25 hours of requests, because a request keeps both services busy. The free amounts are shared by every project on the billing account. Old images add up slowly: delete them now and then with `gcloud artifacts docker images delete`.
+
+**If Liner notes is deployed**, its Google searches cost extra. Google includes 5,000 search queries a month, shared by all Gemini 3 and 4 models, then charges $14 per 1,000, and one question can use several queries. Only a daily limit in the app would cap that, and it doesn't have one yet: it limits each session to 10 questions a minute. A budget alert only sends a warning.
