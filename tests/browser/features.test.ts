@@ -795,6 +795,175 @@ test('disconnecting after the session expired returns to signed out', async () =
   }
 });
 
+// Signed in to Spotify with two described songs. The publish gets `published`, and Disconnect
+// signs out, unless `handle` answers the request first.
+async function describedPublishPage(
+  published: unknown,
+  handle: (route: Route, path: string, state: SignInState) => Promise<boolean> = async () => false,
+) {
+  return connectionPage(async (route, path, state) => {
+    if (await handle(route, path, state)) return true;
+
+    if (path === '/api/describe') {
+      await route.fulfill({ json: describedSongs() });
+    } else if (path === '/api/playlists') {
+      await route.fulfill({ json: published });
+    } else if (path === '/api/session' && route.request().method() === 'DELETE') {
+      state.service = null;
+      await route.fulfill({ json: { disconnected: true } });
+    } else {
+      return false;
+    }
+
+    return true;
+  }, 'spotify');
+}
+
+// The publish the page keeps in session storage so it can be checked after a reload.
+function storedPublish(page: Page) {
+  return page.evaluate(() => sessionStorage.getItem('aftertone.pending-publish.v1'));
+}
+
+// Answers the next confirm and returns its question.
+function answerConfirm(page: Page, accept: boolean) {
+  return new Promise<string>((resolve) => {
+    page.once('dialog', (dialog) => {
+      resolve(dialog.message());
+      void (accept ? dialog.accept() : dialog.dismiss());
+    });
+  });
+}
+
+test('disconnecting after a completed publish clears it the way Start a new mix does', async () => {
+  const { page, context } = await describedPublishPage(completedPublish(2));
+
+  try {
+    await describe(page);
+    await page.getByText('Morning song').waitFor();
+    await page.getByLabel('Playlist name').fill('Road trip');
+    await page.getByRole('button', { name: 'Make my playlist' }).click();
+    await page.getByRole('heading', { name: 'Back in rotation.' }).waitFor();
+    const question = answerConfirm(page, true);
+    await page.getByRole('button', { name: 'Disconnect' }).click();
+    assert.equal(await question, 'Disconnect and clear your albums and songs?');
+    await page.getByRole('button', { name: 'Connect Spotify' }).waitFor();
+    assert.equal(await storedPublish(page), null);
+    // The next mix doesn't go out under the finished playlist's name.
+    assert.equal(await page.getByLabel('Playlist name').inputValue(), 'My rediscovered favorites');
+  } finally {
+    await context.close();
+  }
+});
+
+test('disconnecting after a failed publish clears it and keeps the name', async () => {
+  const { page, context } = await describedPublishPage({
+    id: 'failed-op',
+    status: 'failed',
+    addedCount: 0,
+  });
+
+  try {
+    await describe(page);
+    await page.getByText('Morning song').waitFor();
+    await page.getByLabel('Playlist name').fill('Evening favorites');
+    await page.getByRole('button', { name: 'Make my playlist' }).click();
+    await page.getByRole('heading', { name: 'Your playlist wasn’t created.' }).waitFor();
+    const question = answerConfirm(page, true);
+    await page.getByRole('button', { name: 'Disconnect' }).click();
+    assert.match(await question, /Your playlist name will be kept\.$/);
+    await page.getByRole('button', { name: 'Connect Spotify' }).waitFor();
+    assert.equal(await storedPublish(page), null);
+    assert.equal(await page.getByLabel('Playlist name').inputValue(), 'Evening favorites');
+  } finally {
+    await context.close();
+  }
+});
+
+test('a publish that needs attention can be disconnected once the user has checked', async () => {
+  const { page, context } = await describedPublishPage(
+    { id: 'gone-op', status: 'processing', addedCount: 0 },
+    async (route, path) => {
+      if (path !== '/api/playlist-operations/gone-op') return false;
+
+      await route.fulfill({
+        status: 404,
+        json: { code: 'not_found', message: 'Publish operation not found.' },
+      });
+
+      return true;
+    },
+  );
+
+  try {
+    await describe(page);
+    await page.getByText('Morning song').waitFor();
+    await page.getByRole('button', { name: 'Make my playlist' }).click();
+    const result = page.getByText('This publish can no longer be checked.', { exact: false });
+    await result.waitFor();
+
+    // Declining the acknowledgment keeps the result and the session.
+    let question = answerConfirm(page, false);
+    await page.getByRole('button', { name: 'Disconnect' }).click();
+    assert.match(await question, /^I have checked my music service/);
+    assert.equal(await result.isVisible(), true);
+    assert.equal(await page.getByRole('button', { name: 'Connect Spotify' }).count(), 0);
+    assert.notEqual(await storedPublish(page), null);
+
+    question = answerConfirm(page, true);
+    await page.getByRole('button', { name: 'Disconnect' }).click();
+    await question;
+    await page.getByRole('button', { name: 'Connect Spotify' }).waitFor();
+    assert.equal(await storedPublish(page), null);
+    assert.equal(await page.getByLabel('Playlist name').inputValue(), 'My rediscovered favorites');
+  } finally {
+    await context.close();
+  }
+});
+
+test('nothing can be published while the session is being deleted', async () => {
+  const held: Route[] = [];
+
+  const { page, context } = await describedPublishPage(completedPublish(2), async (route, path) => {
+    if (path !== '/api/session' || route.request().method() !== 'DELETE') return false;
+    held.push(route);
+
+    return true;
+  });
+
+  try {
+    await describe(page);
+    await page.getByText('Morning song').waitFor();
+    const publish = page.getByRole('button', { name: 'Make my playlist' });
+    assert.equal(await publish.isEnabled(), true);
+    void answerConfirm(page, true);
+    await page.getByRole('button', { name: 'Disconnect' }).click();
+    await until(() => held.length === 1);
+    assert.equal(await publish.isDisabled(), true);
+    assert.equal(await page.getByRole('button', { name: 'Disconnect' }).isDisabled(), true);
+  } finally {
+    await context.close();
+  }
+});
+
+test('a publish that is still processing keeps Disconnect disabled', async () => {
+  const { page, context } = await fixturePage(async (route, path) => {
+    if (path !== '/api/playlists' && path !== '/api/playlist-operations/pending-op') return false;
+    await route.fulfill({ json: { id: 'pending-op', status: 'processing', addedCount: 0 } });
+
+    return true;
+  });
+
+  try {
+    await confirmPhoto(page);
+    await page.getByRole('button', { name: 'Make my playlist' }).click();
+    await page.getByRole('heading', { name: 'Your mix is on its way.' }).waitFor();
+    // Disconnecting now would lose the way to check this publish.
+    assert.equal(await page.getByRole('button', { name: 'Disconnect' }).isDisabled(), true);
+  } finally {
+    await context.close();
+  }
+});
+
 test('an older session check never replaces a newer one', async () => {
   const held: Route[] = [];
   let checks = 0;

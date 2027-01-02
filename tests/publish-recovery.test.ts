@@ -3,7 +3,9 @@ import test from 'node:test';
 import {
   acknowledgeableUncertainty,
   definitiveRejection,
+  finishedPublish,
   irretrievablePublish,
+  publishHoldsSession,
   publishTimeoutMs,
   readPendingPublish,
   readPlaylistOperation,
@@ -100,4 +102,26 @@ test('a publish the server can no longer report becomes acknowledgeable without 
   assert.equal(expired.operation?.id, 'op-1');
   assert.equal(expired.operation?.addedCount, 3);
   assert.equal(expired.operation?.playlistUrl, 'u');
+});
+
+test('only a completed or failed publish is finished', () => {
+  assert.equal(finishedPublish('completed'), true);
+  assert.equal(finishedPublish('failed'), true);
+  assert.equal(finishedPublish('processing'), false);
+  assert.equal(finishedPublish('needs_attention'), false);
+  assert.equal(finishedPublish(undefined), false);
+});
+
+test('only an unsent or processing publish holds its session', () => {
+  const withStatus = (status: 'processing' | 'completed' | 'failed' | 'needs_attention') => ({
+    ...saved,
+    operation: { id: 'op-1', status, addedCount: 0 },
+  });
+
+  assert.equal(publishHoldsSession(null), false);
+  assert.equal(publishHoldsSession(saved), true);
+  assert.equal(publishHoldsSession(withStatus('processing')), true);
+  assert.equal(publishHoldsSession(withStatus('completed')), false);
+  assert.equal(publishHoldsSession(withStatus('failed')), false);
+  assert.equal(publishHoldsSession(withStatus('needs_attention')), false);
 });
